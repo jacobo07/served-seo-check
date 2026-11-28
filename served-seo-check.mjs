@@ -1,0 +1,422 @@
+#!/usr/bin/env node
+// served-seo-check: checks the HTML your server really sends, page by page, starting from your sitemap.
+//
+//   node served-seo-check.mjs https://example.com [--max 200] [--max-links 300] [--concurrency 4]
+//
+// Exit code: 0 = no failures (warnings allowed), 1 = failures found, 2 = could not run.
+// No dependencies. Node 18 or newer (it uses the built-in fetch).
+//
+// Before it looks at your site it runs its own checks on pages that are broken on purpose.
+// If it cannot find a defect it planted itself, it stops: a checker that cannot fail proves nothing.
+
+const VERSION = "1.0.0";
+const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
+
+// ---------------------------------------------------------------------------------------------
+// Parsing. Attributes are read in any order, any case, with double, single or no quotes, because
+// every CMS writes them differently (Next.js: rel, hrefLang, href; WordPress: rel, hreflang, href;
+// hand-written HTML: anything).
+// ---------------------------------------------------------------------------------------------
+
+export function decode(s) {
+  return s
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+export function parseAttrs(tag) {
+  const out = {};
+  const inner = tag.replace(/^<\s*[a-zA-Z][a-zA-Z0-9-]*/, "").replace(/\/?\s*>$/, "");
+  const re = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const m of inner.matchAll(re)) {
+    const name = m[1].toLowerCase();
+    if (!(name in out)) out[name] = decode(m[2] ?? m[3] ?? m[4] ?? "");
+  }
+  return out;
+}
+
+/** Remove comments, scripts and styles so a tag inside them is not counted. JSON-LD is read before. */
+function visible(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<script\b[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style\b[\s\S]*?<\/style\s*>/gi, "");
+}
+
+function tags(html, name) {
+  return [...html.matchAll(new RegExp(`<${name}\\b[^>]*>`, "gi"))].map((m) => parseAttrs(m[0]));
+}
+
+function headOf(html) {
+  const i = html.search(/<\/head\s*>/i);
+  return i === -1 ? html : html.slice(0, i);
+}
+
+const hasToken = (value, token) => (value || "").toLowerCase().split(/[\s,]+/).includes(token);
+
+export function normalize(u, base) {
+  try {
+    const x = new URL(u, base);
+    if (x.protocol !== "http:" && x.protocol !== "https:") return null;
+    x.hash = "";
+    return x.href;
+  } catch {
+    return null;
+  }
+}
+
+const bareHost = (u) => new URL(u).hostname.replace(/^www\./, "");
+export const sameSite = (u, base) => bareHost(u) === bareHost(base);
+
+const LANG = /^(x-default|[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|\d{3}))?)$/i;
+
+/** Everything the checks need from one page. */
+export function readPage(p) {
+  const raw = p.html || "";
+  const jsonld = [...raw.matchAll(/<script\b[^>]*type\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => m[1]);
+  const html = visible(raw);
+  const head = headOf(html);
+  const titles = [...head.matchAll(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/gi)].map((m) => decode(m[1]).replace(/\s+/g, " ").trim());
+  const metas = tags(head, "meta");
+  const links = tags(head, "link");
+  const rel = (l) => (l.rel || "").toLowerCase().split(/\s+/);
+  const descriptions = metas.filter((m) => (m.name || "").toLowerCase() === "description").map((m) => (m.content || "").trim());
+  const robots = metas.filter((m) => ["robots", "googlebot"].includes((m.name || "").toLowerCase())).map((m) => m.content || "");
+  const canonicals = links.filter((l) => rel(l).includes("canonical")).map((l) => normalize(l.href || "", p.url));
+  const alternates = links.filter((l) => rel(l).includes("alternate") && l.hreflang !== undefined)
+    .map((l) => ({ lang: l.hreflang.toLowerCase(), href: normalize(l.href || "", p.url) }));
+  const h1 = (html.match(/<h1[\s>]/gi) || []).length;
+  const anchors = tags(html, "a").map((a) => a.href).filter(Boolean).map((h) => normalize(h, p.url)).filter(Boolean);
+  return { titles, descriptions, robots, canonicals, alternates, h1, jsonld, anchors };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The checks. A pure function over fetched pages, so it can be tested on pages broken on purpose.
+// page = { url, status, location?, html, xrobots?, isHtml }
+// ---------------------------------------------------------------------------------------------
+
+export function analyze(pages) {
+  const out = [];
+  const add = (level, code, url, msg) => out.push({ level, code, url, msg });
+  const titles = new Map();
+  const descs = new Map();
+  const alt = new Map();
+  const fetched = new Set(pages.filter((p) => p.status === 200 && p.isHtml).map((p) => normalize(p.url)));
+
+  for (const p of pages) {
+    if (p.status === 0) { add("FAIL", "fetch", p.url, `could not fetch: ${p.error}`); continue; }
+    if (p.status >= 300 && p.status < 400) { add("FAIL", "redirect", p.url, `is in the sitemap but redirects (HTTP ${p.status}) to ${p.location}`); continue; }
+    if (p.status !== 200) { add("FAIL", "status", p.url, `HTTP ${p.status}${looksLikeChallenge(p) ? " (a bot-protection page, not the real page)" : ""}`); continue; }
+    if (!p.isHtml) continue;
+    const r = readPage(p);
+
+    if (r.titles.length === 0 || (r.titles.length === 1 && !r.titles[0])) add("FAIL", "title", p.url, "no <title>");
+    else if (r.titles.length > 1) add("FAIL", "title", p.url, `${r.titles.length} <title> tags`);
+    else if (titles.has(r.titles[0])) add("WARN", "title-dup", p.url, `same <title> as ${titles.get(r.titles[0])}`);
+    else titles.set(r.titles[0], p.url);
+
+    if (r.descriptions.length === 0 || (r.descriptions.length === 1 && !r.descriptions[0])) add("WARN", "description", p.url, "no meta description");
+    else if (r.descriptions.length > 1) add("FAIL", "description", p.url, `${r.descriptions.length} meta descriptions`);
+    else if (descs.has(r.descriptions[0])) add("WARN", "description-dup", p.url, `same meta description as ${descs.get(r.descriptions[0])}`);
+    else descs.set(r.descriptions[0], p.url);
+
+    if (r.h1 === 0) add("WARN", "h1", p.url, "no <h1>");
+    else if (r.h1 > 1) add("WARN", "h1", p.url, `${r.h1} <h1> tags`);
+
+    if (r.robots.some((c) => hasToken(c, "noindex")) || hasToken(p.xrobots, "noindex"))
+      add("FAIL", "noindex", p.url, "is in the sitemap but tells search engines not to index it (noindex)");
+
+    if (r.canonicals.length === 0) add("WARN", "canonical", p.url, "no canonical");
+    else if (r.canonicals.length > 1) add("FAIL", "canonical", p.url, `${r.canonicals.length} canonical tags`);
+    else if (r.canonicals[0] !== normalize(p.url)) add("FAIL", "canonical", p.url, `canonical points to ${r.canonicals[0]}, not to the page itself`);
+
+    for (const block of r.jsonld) {
+      try { JSON.parse(block); } catch { add("FAIL", "json-ld", p.url, "a JSON-LD block does not parse"); }
+    }
+
+    if (r.alternates.length) {
+      const langs = {};
+      for (const a of r.alternates) {
+        if (!LANG.test(a.lang)) add("FAIL", "hreflang", p.url, `hreflang "${a.lang}" is not a valid language code`);
+        if (!a.href) { add("FAIL", "hreflang", p.url, `hreflang ${a.lang} has no usable href`); continue; }
+        if (langs[a.lang] && langs[a.lang] !== a.href) add("FAIL", "hreflang", p.url, `hreflang ${a.lang} points to two different pages`);
+        langs[a.lang] = a.href;
+      }
+      alt.set(normalize(p.url), langs);
+    }
+  }
+
+  // Reciprocity: if A names B as its translation, B must name A back. Pages with no hreflang at all
+  // are fine: a site in one language does not need it.
+  for (const [url, langs] of alt) {
+    if (!Object.values(langs).includes(url)) { add("FAIL", "hreflang", url, "the hreflang set does not include the page itself"); continue; }
+    for (const [lang, target] of Object.entries(langs)) {
+      if (lang === "x-default" || target === url) continue;
+      const back = alt.get(target);
+      if (back === undefined) {
+        // Fetched and readable but with no hreflang at all: it cannot point back. Not fetched: the
+        // caller fetches hreflang targets outside the sitemap and runs this again with them.
+        if (fetched.has(target)) add("FAIL", "hreflang", url, `hreflang ${lang} -> ${target}, which has no hreflang and does not point back`);
+        continue;
+      }
+      if (!Object.values(back).includes(url)) add("FAIL", "hreflang", url, `hreflang ${lang} -> ${target} does not point back`);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls: pages broken on purpose. Each must be reported, and the clean ones must stay clean.
+// ---------------------------------------------------------------------------------------------
+
+const S = "https://site.example";
+
+function nextStyle(path, o = {}) {
+  const url = S + path;
+  const es = o.es ?? S + path.replace(/^\/en/, "/es");
+  const en = o.en ?? S + path.replace(/^\/es/, "/en");
+  const head = (o.titles ?? [path]).map((t) => `<title>${t}</title>`).join("") +
+    (o.noDesc ? "" : `<meta name="description" content="${o.desc ?? "about " + path}"/>`) +
+    (o.robots ? `<meta name="robots" content="${o.robots}"/>` : "") +
+    (o.canons ?? [o.canon ?? url]).map((c) => `<link rel="canonical" href="${c}"/>`).join("") +
+    (o.noAlt ? "" : `<link rel="alternate" hrefLang="es" href="${es}"/><link rel="alternate" hrefLang="en" href="${en}"/>`) +
+    (o.badLang ? `<link rel="alternate" hrefLang="${o.badLang}" href="${url}"/>` : "") +
+    (o.ld ? `<script type="application/ld+json">${o.ld}</script>` : "");
+  return { url, status: o.status ?? 200, location: o.location, xrobots: o.xrobots ?? "", isHtml: true,
+    html: `<!doctype html><html><head>${head}</head><body>${"<h1>x</h1>".repeat(o.h1 ?? 1)}</body></html>` };
+}
+
+/** The same clean page as WordPress and hand-written HTML write it: other order, case and quotes. */
+function wordpressStyle(path, otherPath) {
+  const url = S + path;
+  const lang = path.slice(1, 3);
+  const other = otherPath.slice(1, 3);
+  const html = `<!DOCTYPE html><html lang='${lang}'><head>
+<!-- <title>commented out</title> -->
+<TITLE>Page ${path}</TITLE>
+<META content='About ${path}' NAME='description'>
+<link href='${url}' rel='canonical' />
+<link hreflang="${lang.toUpperCase()}" href="${url}" rel="alternate">
+<link href=${S + otherPath} rel=alternate hreflang=${other}>
+<script>var s = "<h1>not a heading</h1>";</script>
+</head><body><H1 class="entry-title">Hello</H1></body></html>`;
+  return { url, status: 200, html, xrobots: "", isHtml: true };
+}
+
+export function runControls() {
+  const problems = [];
+  const fails = (pages) => analyze(pages).filter((f) => f.level === "FAIL");
+  const clean = [
+    ["clean bilingual pair (Next.js style)", [nextStyle("/es/a"), nextStyle("/en/a")]],
+    ["clean bilingual pair (WordPress style: other order, case and quotes)", [wordpressStyle("/es/b", "/en/b"), wordpressStyle("/en/b", "/es/b")]],
+    ["clean single-language page with no hreflang", [nextStyle("/a", { noAlt: true })]],
+  ];
+  for (const [label, pages] of clean) {
+    const f = analyze(pages);
+    if (f.length) problems.push(`clean case reported something: ${label}: ${f.map((x) => x.msg).join("; ")}`);
+  }
+  const broken = [
+    ["no title", "title", [nextStyle("/a", { noAlt: true, titles: [] })]],
+    ["two titles", "title", [nextStyle("/a", { noAlt: true, titles: ["A", "B"] })]],
+    ["canonical to another page", "canonical", [nextStyle("/a", { noAlt: true, canon: S + "/" })]],
+    ["two canonicals", "canonical", [nextStyle("/a", { noAlt: true, canons: [S + "/a", S + "/a"] })]],
+    ["noindex meta on a sitemap page", "noindex", [nextStyle("/a", { noAlt: true, robots: "noindex, follow" })]],
+    ["noindex header on a sitemap page", "noindex", [nextStyle("/a", { noAlt: true, xrobots: "noindex" })]],
+    ["hreflang that does not point back", "hreflang", [nextStyle("/es/a"), nextStyle("/en/a", { es: S + "/es/z" }), nextStyle("/es/z", { en: S + "/en/z" }), nextStyle("/en/z")]],
+    ["hreflang set without the page itself", "hreflang", [nextStyle("/es/a", { es: S + "/es/other" })]],
+    ["invalid hreflang code", "hreflang", [nextStyle("/es/a", { badLang: "english" }), nextStyle("/en/a")]],
+    ["broken JSON-LD", "json-ld", [nextStyle("/a", { noAlt: true, ld: "{not json" })]],
+    ["sitemap URL that redirects", "redirect", [nextStyle("/a", { status: 301, location: S + "/b" })]],
+    ["sitemap URL that 404s", "status", [nextStyle("/a", { status: 404 })]],
+    ["translation that has no hreflang at all", "hreflang", [nextStyle("/es/a"), nextStyle("/en/a", { noAlt: true })]],
+    ["two meta descriptions", "description", [{ ...nextStyle("/a", { noAlt: true }), html: nextStyle("/a", { noAlt: true }).html.replace("</head>", '<meta name="description" content="again"></head>') }]],
+  ];
+  for (const [label, code, pages] of broken) {
+    if (!fails(pages).some((f) => f.code === code)) problems.push(`planted defect went unreported: ${label}`);
+  }
+  const wp = readPage(wordpressStyle("/es/b", "/en/b"));
+  if (wp.alternates.length !== 2 || wp.titles.length !== 1 || wp.h1 !== 1) problems.push("WordPress-style page was not read correctly");
+  // The shape a real host sent instead of its sitemap (2026-11-29): HTTP 202, a tiny page that refreshes.
+  const challenge = { status: 202, html: '<html><head><link rel="icon" href="data:;"><meta http-equiv="refresh" content="0;/.well-known/x"></head></html>' };
+  if (!looksLikeChallenge(challenge)) problems.push("bot-protection page was not recognised");
+  if (looksLikeChallenge({ status: 200, html: nextStyle("/a").html })) problems.push("a normal page was taken for a bot-protection page");
+  return { problems, planted: broken.length + 2, clean: clean.length };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------------------------
+
+async function get(url, { follow = false } = {}) {
+  try {
+    const r = await fetch(url, {
+      redirect: follow ? "follow" : "manual",
+      headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5" },
+      signal: AbortSignal.timeout(20000),
+    });
+    const ctype = r.headers.get("content-type") || "";
+    const isHtml = /html/i.test(ctype);
+    const wantBody = r.status === 200 && (isHtml || follow);
+    const html = wantBody ? await r.text() : (await r.arrayBuffer().catch(() => null), "");
+    return { url, status: r.status, location: r.headers.get("location"), xrobots: r.headers.get("x-robots-tag") || "", html, isHtml };
+  } catch (e) {
+    return { url, status: 0, error: e?.cause?.code || e?.name || String(e), html: "", isHtml: false };
+  }
+}
+
+async function mapLimit(items, n, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
+    while (i < items.length) { const k = i++; out[k] = await fn(items[k]); }
+  }));
+  return out;
+}
+
+const locs = (xml) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => decode(m[1]));
+
+async function discoverSitemap(base, max, notes, tried) {
+  const robots = await get(base + "/robots.txt", { follow: true });
+  const fromRobots = robots.status === 200 ? [...robots.html.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]) : [];
+  const queue = [...new Set([...fromRobots, base + "/sitemap.xml", base + "/sitemap_index.xml"])];
+  const seen = new Set();
+  const urls = [];
+  let found = false;
+  while (queue.length && urls.length < max) {
+    const sm = queue.shift();
+    if (seen.has(sm)) continue;
+    seen.add(sm);
+    if (/\.gz($|\?)/i.test(sm)) { notes.push(`skipped compressed sitemap ${sm}`); continue; }
+    const r = await get(sm, { follow: true });
+    if (r.status !== 200 || !/<(urlset|sitemapindex)\b/i.test(r.html)) {
+      tried.push(`${sm}: ${r.status === 0 ? "could not fetch (" + r.error + ")" : "HTTP " + r.status}${looksLikeChallenge(r) ? ", a bot-protection page instead of the file" : ""}`);
+      continue;
+    }
+    found = true;
+    if (/<sitemapindex\b/i.test(r.html)) queue.push(...locs(r.html));
+    else for (const u of locs(r.html)) if (urls.length < max && !urls.includes(u)) urls.push(u);
+  }
+  return found ? urls : null;
+}
+
+/** Hosts with bot protection answer automated clients with a tiny page that refreshes or runs a
+ *  script, often with HTTP 202 or 403, instead of the real file. Saying so beats "no sitemap". */
+export function looksLikeChallenge(r) {
+  const h = r.html || "";
+  return r.status === 202 || (h.length < 3000 && /http-equiv\s*=\s*["']?refresh|captcha|challenge/i.test(h));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------------------------
+
+function arg(name, def) {
+  const i = process.argv.indexOf(name);
+  return i === -1 ? def : Number(process.argv[i + 1]);
+}
+
+async function main() {
+  const c = runControls();
+  if (c.problems.length) {
+    console.log("The checker failed its own controls, so its results cannot be trusted:");
+    for (const p of c.problems) console.log("  - " + p);
+    return 2;
+  }
+  console.log(`ok    controls: ${c.planted} planted defects caught, ${c.clean} clean cases stayed clean`);
+
+  const input = process.argv[2];
+  if (!input || input.startsWith("--")) {
+    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4]");
+    return input ? 2 : 0;
+  }
+  const base = new URL(/^https?:\/\//.test(input) ? input : "https://" + input).origin;
+  const max = arg("--max", 200);
+  const maxLinks = arg("--max-links", 300);
+  const conc = arg("--concurrency", 4);
+  const notes = [];
+
+  const tried = [];
+  const urls = await discoverSitemap(base, max, notes, tried);
+  if (!urls) {
+    console.log(`\nCould not read a sitemap at ${base}. What the server answered:`);
+    for (const t of tried) console.log("  - " + t);
+    if (tried.some((t) => t.includes("bot-protection"))) {
+      console.log("\nYour host is answering automated tools with a bot-protection page. This check cannot see past it.");
+      console.log("Ask your host whether search engine crawlers get the real pages (Google Search Console > URL Inspection shows what Google receives).");
+    }
+    return 2;
+  }
+  const onSite = urls.filter((u) => normalize(u) && sameSite(u, base));
+  if (onSite.length < urls.length) notes.push(`${urls.length - onSite.length} sitemap URL(s) on another host were skipped`);
+  if (urls.length >= max) notes.push(`stopped at ${max} pages (raise it with --max)`);
+
+  const pages = await mapLimit(onSite, conc, (u) => get(u));
+  const findings = analyze(pages);
+
+  // Internal links that are not in the sitemap, and hreflang targets that were not fetched.
+  const inSitemap = new Set(onSite.map((u) => normalize(u)));
+  const linkFrom = new Map();
+  const hrefFrom = new Map();
+  for (const p of pages) {
+    if (p.status !== 200 || !p.isHtml) continue;
+    const r = readPage(p);
+    for (const a of r.anchors) if (sameSite(a, base) && !inSitemap.has(a) && !linkFrom.has(a)) linkFrom.set(a, p.url);
+    for (const a of r.alternates) if (a.href && !inSitemap.has(a.href) && !hrefFrom.has(a.href)) hrefFrom.set(a.href, p.url);
+  }
+  // hreflang targets go first: reciprocity is a correctness check, an extra link only a status check.
+  // Both share the --max-links budget, so a run never asks someone's server for more than it said.
+  const hrefTargets = [...hrefFrom.keys()];
+  const links = [...linkFrom.keys()].filter((u) => !hrefFrom.has(u));
+  const extra = [...hrefTargets, ...links].slice(0, maxLinks);
+  const cutHref = Math.max(0, hrefTargets.length - maxLinks);
+  const cutLinks = links.length - Math.max(0, maxLinks - hrefTargets.length);
+  if (cutHref) notes.push(`${cutHref} translation(s) outside the sitemap not checked for reciprocity (raise --max-links)`);
+  if (cutLinks > 0) notes.push(`${cutLinks} linked URL(s) not checked (raise it with --max-links)`);
+  const sitemapComplete = urls.length < max;
+  const extraPages = await mapLimit(extra, conc, (u) => get(u));
+  const notListed = [];
+  for (const p of extraPages) {
+    const from = linkFrom.get(p.url) ?? hrefFrom.get(p.url);
+    const kind = linkFrom.has(p.url) ? "link" : "hreflang target";
+    if (p.status === 0) findings.push({ level: "FAIL", code: "link", url: from, msg: `${kind} ${p.url}: could not fetch (${p.error})` });
+    else if (p.status >= 400) findings.push({ level: "FAIL", code: "link", url: from, msg: `${kind} ${p.url}: HTTP ${p.status}` });
+    else if (p.status >= 300) findings.push({ level: "WARN", code: "link-redirect", url: from, msg: `${kind} ${p.url} redirects to ${p.location}` });
+    // A query-string variant of a listed page (/contact?plan=pro) is not a missing page.
+    else if (p.isHtml && kind === "link" && !inSitemap.has(p.url.split("?")[0])) notListed.push(p.url);
+  }
+  // hreflang targets outside the sitemap still have to point back.
+  const hrefPages = extraPages.filter((p) => hrefFrom.has(p.url) && p.status === 200 && p.isHtml);
+  if (hrefPages.length) {
+    const recheck = analyze([...pages.filter((p) => p.status === 200 && p.isHtml), ...hrefPages])
+      .filter((f) => f.code === "hreflang" && / does not point back$/.test(f.msg));
+    for (const f of recheck) if (!findings.some((g) => g.url === f.url && g.msg === f.msg)) findings.push(f);
+  }
+  // Only meaningful when the whole sitemap was read: with --max hit, the page may simply be further down.
+  if (notListed.length && sitemapComplete) findings.push({ level: "WARN", code: "not-in-sitemap", url: base,
+    msg: `${notListed.length} linked page(s) answer 200 but are not in the sitemap, e.g. ${notListed.slice(0, 5).join(", ")}` });
+
+  const fails = findings.filter((f) => f.level === "FAIL");
+  const warns = findings.filter((f) => f.level === "WARN");
+  console.log(`      ${pages.length} pages from the sitemap, ${extraPages.length} other linked URLs checked`);
+  for (const n of notes) console.log(`note  ${n}`);
+  const show = (list, label) => {
+    if (!list.length) return;
+    console.log(`\n${label} (${list.length})`);
+    for (const f of list.slice(0, 100)) console.log(`  - ${f.url.replace(base, "") || "/"}: ${f.msg}`);
+    if (list.length > 100) console.log(`  ... and ${list.length - 100} more`);
+  };
+  show(fails, "FAIL");
+  show(warns, "WARN");
+  console.log(`\nSERVED_SEO_CHECK=${fails.length ? "FAIL" : "PASS"}  pages=${pages.length} fail=${fails.length} warn=${warns.length}  ${base}`);
+  return fails.length ? 1 : 0;
+}
+
+// exitCode, never process.exit(): exiting while fetch sockets are still closing trips a libuv
+// assertion on Windows and the shell gets a garbage exit code instead of 0, 1 or 2.
+const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, "/").split("/").pop());
+if (isMain) main().then((code) => { process.exitCode = code; }, (e) => { console.error(e); process.exitCode = 2; });
