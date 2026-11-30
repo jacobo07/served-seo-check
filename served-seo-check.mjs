@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 // served-seo-check: checks the HTML your server really sends, page by page, starting from your sitemap.
 //
-//   node served-seo-check.mjs https://example.com [--max 200] [--max-links 300] [--concurrency 4]
+//   node served-seo-check.mjs https://example.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot]
 //
 // Exit code: 0 = no failures (warnings allowed), 1 = failures found, 2 = could not run.
 // No dependencies. Node 18 or newer (it uses the built-in fetch).
 //
 // Before it looks at your site it runs its own checks on pages that are broken on purpose.
 // If it cannot find a defect it planted itself, it stops: a checker that cannot fail proves nothing.
+//
+// 1.1: redirects are followed to the end and shown hop by hop (idea: Erwin Verbeek), and --googlebot
+// compares what a browser and a Googlebot user agent receive (idea: Samuel Ting).
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -110,7 +113,11 @@ export function analyze(pages) {
 
   for (const p of pages) {
     if (p.status === 0) { add("FAIL", "fetch", p.url, `could not fetch: ${p.error}`); continue; }
-    if (p.status >= 300 && p.status < 400) { add("FAIL", "redirect", p.url, `is in the sitemap but redirects (HTTP ${p.status}) to ${p.location}`); continue; }
+    if (p.status >= 300 && p.status < 400) {
+      add("FAIL", "redirect", p.url, `is in the sitemap but redirects: ${p.chain ? describeChain(p.chain) : `HTTP ${p.status} to ${p.location}`}`);
+      if (p.chain) for (const c of chainProblems(p.chain)) add(c.level, c.code, p.url, c.msg);
+      continue;
+    }
     if (p.status !== 200) { add("FAIL", "status", p.url, `HTTP ${p.status}${looksLikeChallenge(p) ? " (a bot-protection page, not the real page)" : ""}`); continue; }
     if (!p.isHtml) continue;
     const r = readPage(p);
@@ -208,7 +215,7 @@ function wordpressStyle(path, otherPath) {
   return { url, status: 200, html, xrobots: "", isHtml: true };
 }
 
-export function runControls() {
+export async function runControls() {
   const problems = [];
   const fails = (pages) => analyze(pages).filter((f) => f.level === "FAIL");
   const clean = [
@@ -245,18 +252,55 @@ export function runControls() {
   const challenge = { status: 202, html: '<html><head><link rel="icon" href="data:;"><meta http-equiv="refresh" content="0;/.well-known/x"></head></html>' };
   if (!looksLikeChallenge(challenge)) problems.push("bot-protection page was not recognised");
   if (looksLikeChallenge({ status: 200, html: nextStyle("/a").html })) problems.push("a normal page was taken for a bot-protection page");
-  return { problems, planted: broken.length + 2, clean: clean.length };
+
+  // Redirect chains, traced over a fake server so the hop-following itself is tested, not only the verdict.
+  const server = {
+    [S + "/old"]: { status: 301, location: "/mid" }, // relative Location must resolve
+    [S + "/mid"]: { status: 302, location: S + "/new" },
+    [S + "/new"]: { status: 200 },
+    [S + "/one"]: { status: 301, location: S + "/new" },
+    [S + "/x"]: { status: 301, location: S + "/y" },
+    [S + "/y"]: { status: 308, location: S + "/x" },
+    [S + "/gone"]: { status: 301, location: S + "/missing" },
+    [S + "/missing"]: { status: 404 },
+  };
+  const fake = async (u) => server[u] ?? { status: 404 };
+  const codes = (ch) => chainProblems(ch).map((p) => `${p.level}:${p.code}`).join(",");
+  const long = await traceChain(S + "/old", fake);
+  const chainChecks = [
+    ["a 2-redirect chain is followed to the end, relative Location included", long.hops.length === 3 && long.hops[2].url === S + "/new" && long.hops[2].status === 200],
+    ["a 2-redirect chain is a WARN", codes(long) === "WARN:redirect-chain"],
+    ["one redirect to a working page adds nothing", codes(await traceChain(S + "/one", fake)) === ""],
+    ["a redirect loop is a FAIL", codes(await traceChain(S + "/x", fake)) === "FAIL:redirect-chain"],
+    ["redirects that end in a 404 are a FAIL", codes(await traceChain(S + "/gone", fake)) === "FAIL:redirect-chain"],
+    ["the chain is shown in the sitemap redirect finding", analyze([{ ...nextStyle("/old", { status: 301, location: "/mid" }), chain: long }]).some((f) => f.code === "redirect" && f.msg.includes(S + "/mid") && f.msg.includes("(200)"))],
+  ];
+  for (const [label, ok] of chainChecks) if (!ok) problems.push(`redirect chain control failed: ${label}`);
+
+  // Browser vs Googlebot.
+  const page = (o) => ({ ...nextStyle("/a", { noAlt: true, ...o }), url: S + "/a" });
+  const gb = (b, g) => compareAsBots(b, g).map((f) => `${f.level}:${f.code}`).join(",");
+  const botChecks = [
+    ["the same page for both is clean", gb(page(), page()) === ""],
+    ["noindex only for Googlebot is a FAIL", gb(page(), page({ robots: "noindex" })) === "FAIL:googlebot-diff"],
+    ["a different canonical for Googlebot is a FAIL", gb(page(), page({ canon: S + "/other" })) === "FAIL:googlebot-diff"],
+    ["a redirect only for Googlebot is a FAIL", gb(page(), { ...page(), status: 301, location: S + "/geo" }) === "FAIL:googlebot-diff"],
+    ["403 only for Googlebot is a WARN, not a FAIL", gb(page(), { ...page(), status: 403, html: "" }) === "WARN:googlebot-blocked"],
+  ];
+  for (const [label, ok] of botChecks) if (!ok) problems.push(`Googlebot control failed: ${label}`);
+
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Network
 // ---------------------------------------------------------------------------------------------
 
-async function get(url, { follow = false } = {}) {
+async function get(url, { follow = false, ua = UA } = {}) {
   try {
     const r = await fetch(url, {
       redirect: follow ? "follow" : "manual",
-      headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5" },
+      headers: { "user-agent": ua, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.5" },
       signal: AbortSignal.timeout(20000),
     });
     const ctype = r.headers.get("content-type") || "";
@@ -312,6 +356,83 @@ export function looksLikeChallenge(r) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Redirect chains. A browser follows 4 hops without a word; a crawler pays for each one, and a
+// chain that ends in a 404 or loops looks fine until you follow it to the end.
+// chain = { hops: [{ url, status }], loop: bool, cut: bool }; the last hop is where it ended.
+// ---------------------------------------------------------------------------------------------
+
+export const MAX_HOPS = 10;
+
+/** Follows redirects one at a time with `fetchOne(url) -> { status, location }`. Pure apart from it. */
+export async function traceChain(url, fetchOne) {
+  const hops = [];
+  const seen = new Set();
+  let cur = url;
+  while (true) {
+    if (seen.has(cur)) return { hops: [...hops, { url: cur, status: null }], loop: true, cut: false };
+    seen.add(cur);
+    const r = await fetchOne(cur);
+    hops.push({ url: cur, status: r.status, error: r.error });
+    if (!(r.status >= 300 && r.status < 400) || !r.location) return { hops, loop: false, cut: false };
+    if (hops.length > MAX_HOPS) return { hops, loop: false, cut: true };
+    const next = normalize(r.location, cur);
+    if (!next) return { hops: [...hops, { url: r.location, status: null, error: "unusable Location header" }], loop: false, cut: false };
+    cur = next;
+  }
+}
+
+export function describeChain(chain) {
+  const parts = [chain.hops[0].url];
+  for (let i = 0; i < chain.hops.length - 1; i++) parts.push(`${chain.hops[i].status} -> ${chain.hops[i + 1].url}`);
+  const last = chain.hops[chain.hops.length - 1];
+  const end = chain.loop ? "(loops back)" : chain.cut ? `(still redirecting after ${MAX_HOPS})` : last.status ? `(${last.status})` : `(${last.error || "could not fetch"})`;
+  return `${parts.join(" ")} ${end}`;
+}
+
+/** What is wrong with a chain beyond "it redirects". A single redirect to a working page: nothing. */
+export function chainProblems(chain) {
+  const out = [];
+  const redirects = chain.hops.filter((h) => h.status >= 300 && h.status < 400).length;
+  const last = chain.hops[chain.hops.length - 1];
+  if (chain.loop) out.push({ level: "FAIL", code: "redirect-chain", msg: `redirect loop: ${describeChain(chain)}` });
+  else if (chain.cut) out.push({ level: "FAIL", code: "redirect-chain", msg: `more than ${MAX_HOPS} redirects: ${describeChain(chain)}` });
+  else if (!last.status || last.status >= 400) out.push({ level: "FAIL", code: "redirect-chain", msg: `the redirects end in ${last.status ? "HTTP " + last.status : "an error"}: ${describeChain(chain)}` });
+  else if (redirects >= 2) out.push({ level: "WARN", code: "redirect-chain", msg: `${redirects} redirects in a row, point it straight to the last one: ${describeChain(chain)}` });
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browser vs Googlebot (--googlebot). CDN bot rules, geo redirects and cookie walls can serve a
+// crawler a different page than the one you see. This asks twice and compares what matters.
+// It cannot prove it is Google, so a host that blocks FAKE Googlebots answers it with 403: that is
+// a warning to check in Search Console, not proof that the real Google is blocked.
+// ---------------------------------------------------------------------------------------------
+
+export const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+export const GOOGLEBOT_UA = "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+
+export function compareAsBots(browser, bot) {
+  const out = [];
+  if (browser.status !== bot.status) {
+    if (browser.status === 200 && [401, 403, 429].includes(bot.status))
+      out.push({ level: "WARN", code: "googlebot-blocked", msg: `a browser gets 200, a Googlebot user agent gets HTTP ${bot.status}. Your host may block bots that only claim to be Google (this tool can't prove it is); check this URL in Search Console > URL Inspection` });
+    else out.push({ level: "FAIL", code: "googlebot-diff", msg: `a browser gets HTTP ${browser.status}${browser.location ? " -> " + browser.location : ""}, Googlebot gets HTTP ${bot.status}${bot.location ? " -> " + bot.location : ""}` });
+    return out;
+  }
+  if (browser.status !== 200 || !browser.isHtml || !bot.isHtml) return out;
+  const a = readPage(browser), b = readPage(bot);
+  const noindex = (p, r) => r.robots.some((c) => hasToken(c, "noindex")) || hasToken(p.xrobots, "noindex");
+  const alts = (r) => r.alternates.map((x) => `${x.lang}=${x.href}`).sort().join(" ");
+  const diffs = [];
+  if (noindex(browser, a) !== noindex(bot, b)) diffs.push(`noindex (browser: ${noindex(browser, a) ? "yes" : "no"}, Googlebot: ${noindex(bot, b) ? "yes" : "no"})`);
+  if ((a.canonicals[0] ?? null) !== (b.canonicals[0] ?? null)) diffs.push(`canonical (browser: ${a.canonicals[0] ?? "none"}, Googlebot: ${b.canonicals[0] ?? "none"})`);
+  if ((a.titles[0] ?? "") !== (b.titles[0] ?? "")) diffs.push(`title (browser: "${a.titles[0] ?? ""}", Googlebot: "${b.titles[0] ?? ""}")`);
+  if (alts(a) !== alts(b)) diffs.push("hreflang set");
+  if (diffs.length) out.push({ level: "FAIL", code: "googlebot-diff", msg: `Googlebot gets a different page than a browser: ${diffs.join("; ")}` });
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------------------------
 
@@ -321,7 +442,7 @@ function arg(name, def) {
 }
 
 async function main() {
-  const c = runControls();
+  const c = await runControls();
   if (c.problems.length) {
     console.log("The checker failed its own controls, so its results cannot be trusted:");
     for (const p of c.problems) console.log("  - " + p);
@@ -331,7 +452,7 @@ async function main() {
 
   const input = process.argv[2];
   if (!input || input.startsWith("--")) {
-    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4]");
+    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot]");
     return input ? 2 : 0;
   }
   const base = new URL(/^https?:\/\//.test(input) ? input : "https://" + input).origin;
@@ -356,7 +477,18 @@ async function main() {
   if (urls.length >= max) notes.push(`stopped at ${max} pages (raise it with --max)`);
 
   const pages = await mapLimit(onSite, conc, (u) => get(u));
+  // Follow every redirect to the end, so the finding shows the whole chain and where it lands.
+  const isRedirect = (p) => p.status >= 300 && p.status < 400;
+  await mapLimit(pages.filter(isRedirect), conc, async (p) => { p.chain = await traceChain(p.url, (u) => get(u)); });
   const findings = analyze(pages);
+
+  // --googlebot: ask for every working sitemap page as a browser and as Googlebot, and compare.
+  if (process.argv.includes("--googlebot")) {
+    const ok = pages.filter((p) => p.status === 200 && p.isHtml);
+    const pairs = await mapLimit(ok, conc, async (p) => [p.url, await get(p.url, { ua: BROWSER_UA }), await get(p.url, { ua: GOOGLEBOT_UA })]);
+    for (const [url, b, g] of pairs) for (const f of compareAsBots(b, g)) findings.push({ ...f, url });
+    notes.push(`--googlebot: ${ok.length} page(s) compared as a browser and as Googlebot`);
+  }
 
   // Internal links that are not in the sitemap, and hreflang targets that were not fetched.
   const inSitemap = new Set(onSite.map((u) => normalize(u)));
@@ -385,7 +517,11 @@ async function main() {
     const kind = linkFrom.has(p.url) ? "link" : "hreflang target";
     if (p.status === 0) findings.push({ level: "FAIL", code: "link", url: from, msg: `${kind} ${p.url}: could not fetch (${p.error})` });
     else if (p.status >= 400) findings.push({ level: "FAIL", code: "link", url: from, msg: `${kind} ${p.url}: HTTP ${p.status}` });
-    else if (p.status >= 300) findings.push({ level: "WARN", code: "link-redirect", url: from, msg: `${kind} ${p.url} redirects to ${p.location}` });
+    else if (p.status >= 300) {
+      const chain = await traceChain(p.url, (u) => get(u));
+      findings.push({ level: "WARN", code: "link-redirect", url: from, msg: `${kind} redirects: ${describeChain(chain)}` });
+      for (const c of chainProblems(chain)) findings.push({ ...c, url: from, msg: `${kind} ${c.msg}` });
+    }
     // A query-string variant of a listed page (/contact?plan=pro) is not a missing page.
     else if (p.isHtml && kind === "link" && !inSitemap.has(p.url.split("?")[0])) notListed.push(p.url);
   }

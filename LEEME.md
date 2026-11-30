@@ -27,13 +27,23 @@ Termina con una línea: `SERVED_SEO_CHECK=PASS` o `SERVED_SEO_CHECK=FAIL`, y có
 después de cada despliegue.
 
 Opciones: `--max 200` (páginas del sitemap), `--max-links 300` (otras direcciones que descarga),
-`--concurrency 4` (peticiones a la vez). Úsalo con tus propias webs.
+`--concurrency 4` (peticiones a la vez), `--googlebot` (abajo). Úsalo con tus propias webs.
+
+**¿Google recibe la misma página que tú?** Con `--googlebot` pide cada página del sitemap dos veces,
+como un navegador normal y como Googlebot, y compara estado, noindex, canonical, título y hreflang.
+Las reglas antibots de una CDN, las redirecciones por país o los muros de cookies pueden servirle a
+un rastreador una página distinta de la que ves tú. Un límite honesto: no puede demostrar que es
+Google, y muchos hosts bloquean a quien solo *dice* ser Google. Así que un 403 solo para Googlebot es
+un WARN que te dice que mires esa URL en la Inspección de URLs de Search Console, no la prueba de que
+el Google de verdad esté bloqueado. (Idea de Samuel Ting.)
 
 ## Qué comprueba
 
 | Nivel | Qué |
 |---|---|
-| FAIL | una página del sitemap que no responde 200, o que redirige |
+| FAIL | una página del sitemap que no responde 200, o que redirige (con la cadena entera, salto a salto) |
+| FAIL | redirecciones que hacen un bucle, acaban en error o pasan de 10 saltos |
+| FAIL | con `--googlebot`: Googlebot recibe otro estado, noindex, canonical, título o hreflang que un navegador |
 | FAIL | una página del sitemap marcada `noindex` (etiqueta meta o cabecera `X-Robots-Tag`) |
 | FAIL | sin `<title>`, o con más de uno |
 | FAIL | más de una meta description |
@@ -43,7 +53,8 @@ Opciones: `--max 200` (páginas del sitemap), `--max-links 300` (otras direccion
 | FAIL | un enlace interno que responde 4xx o 5xx |
 | WARN | sin meta description, sin canonical, sin `<h1>` o con más de uno |
 | WARN | dos páginas con el mismo título o la misma descripción |
-| WARN | un enlace interno que redirige |
+| WARN | un enlace interno que redirige (con su cadena entera), y 2 o más redirecciones seguidas (idea de Erwin Verbeek) |
+| WARN | con `--googlebot`: un navegador recibe la página y un user agent de Googlebot recibe 401, 403 o 429 |
 | WARN | páginas enlazadas que funcionan pero no están en el sitemap |
 
 Una web en un solo idioma no necesita hreflang, así que una página sin él está bien. Solo los
@@ -51,7 +62,7 @@ errores claros son FAIL; lo discutible es WARN, y un PASS con avisos es un estad
 
 ## Por qué te puedes fiar de un PASS
 
-Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 16 fallos
+Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 27 fallos
 sembrados que tiene que encontrar y 3 páginas limpias que tienen que seguir limpias. Una de las
 limpias está escrita como escriben las etiquetas WordPress y el HTML hecho a mano (otro orden,
 otras mayúsculas, otras comillas), porque una comprobación que solo entiende un CMS da errores que
