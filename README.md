@@ -33,6 +33,31 @@ one you see. One honest limit: it can't prove it is Google, and many hosts block
 *claim* to be Google. So a 403 only for Googlebot is a WARN that tells you to check that URL in
 Search Console's URL Inspection, not proof that the real Google is blocked. (Idea: Samuel Ting.)
 
+**Are you linking to pages Google never shows?** (Idea and method: Max Aulne.) An internal link to a
+page Google doesn't serve spends signal on a page that can't answer a query. With `--index-check` it
+asks Google's Programmable Search Engine for `site:<url>` for every working sitemap page. A page that
+returns nothing is a WARN, and so is every page in your sitemap that links to it, so you know which
+links to move or which page to improve first. Setup, once:
+
+1. Create an engine at [programmablesearchengine.google.com](https://programmablesearchengine.google.com)
+   with your site as a source, and copy its ID (the `cx`).
+2. In Google Cloud, turn on the Custom Search API and create an API key.
+3. Put both in environment variables, never on the command line, then run it:
+
+```
+GOOGLE_CSE_KEY=your-key GOOGLE_CSE_CX=your-cx node served-seo-check.mjs https://your-site.com --index-check
+```
+
+(PowerShell: `$env:GOOGLE_CSE_KEY="your-key"; $env:GOOGLE_CSE_CX="your-cx"` first.)
+
+The free tier gives 100 queries a day. Answers are saved in `served-seo-index-cache.json` (change it
+with `--index-cache file`) and reused for 7 days, so a big site gets checked over several days: run it
+again tomorrow and it carries on where it stopped. `--index-limit 100` caps the queries per run. Honest
+limits: Google doesn't publish which pages sit in a secondary index, so "returns nothing" is a strong
+sign, not proof; confirm a page in Search Console before you rewrite it. A quota or key error never
+marks a page as out: the run just stops and says why. And per Max's post, Google is retiring the
+"search the entire web" option on January 1, 2027; adding your site as a source is what this uses.
+
 ## What it checks
 
 | Level | What |
@@ -52,13 +77,14 @@ Search Console's URL Inspection, not proof that the real Google is blocked. (Ide
 | WARN | an internal link that redirects (with its whole chain), and 2 or more redirects in a row (idea: Erwin Verbeek) |
 | WARN | with `--googlebot`: a browser gets the page, a Googlebot user agent gets 401, 403 or 429 |
 | WARN | linked pages that work but are not in the sitemap |
+| WARN | with `--index-check`: a sitemap page Google's search API returns nothing for, and the pages that link to it (idea: Max Aulne) |
 
 A site in one language does not need hreflang, so pages without it are fine. Only clear errors are
 FAIL; the debatable ones are WARN, so a PASS with warnings is a reasonable state.
 
 ## Why you can trust a PASS
 
-Before it looks at your site, the script runs itself on pages that are broken on purpose: 27 planted
+Before it looks at your site, the script runs itself on pages that are broken on purpose: 37 planted
 defects that it must catch, and 3 clean pages that must stay clean. The redirect checks run against a
 small fake server (a 2-hop chain with a relative `Location`, a loop, a chain that ends in a 404), so
 the hop-following itself is tested, not just the verdict. One of the clean pages is

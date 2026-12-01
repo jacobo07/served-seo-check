@@ -11,8 +11,10 @@
 //
 // 1.1: redirects are followed to the end and shown hop by hop (idea: Erwin Verbeek), and --googlebot
 // compares what a browser and a Googlebot user agent receive (idea: Samuel Ting).
+// 1.2: --index-check flags sitemap pages Google's search API doesn't return, and the links that point at them
+// (idea and method: Max Aulne).
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -289,7 +291,38 @@ export async function runControls() {
   ];
   for (const [label, ok] of botChecks) if (!ok) problems.push(`Googlebot control failed: ${label}`);
 
-  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length, clean: clean.length };
+  // Main-index signal, over a fake API: A is served, B is not, C could not be told.
+  const A = S + "/a", B = S + "/b", C = S + "/c";
+  const api = { [A]: { status: 200, json: { searchInformation: { totalResults: "3" }, items: [{}] } },
+    [B]: { status: 200, json: { searchInformation: { totalResults: "0" } } },
+    [C]: { status: 429, json: { error: { errors: [{ reason: "dailyLimitExceeded" }] } } } };
+  let calls = 0;
+  const ask = async (u) => { calls++; return api[u]; };
+  const cache = {};
+  const run1 = await checkIndex([A, B, C], { ask, cache, limit: 100, now: 1e12 });
+  const linksTo = new Map([[B, [A]], [C, [A]], [A, [B]]]);
+  const codesOf = (fs) => fs.map((f) => `${f.code}@${f.url}`).sort().join(",");
+  const found = codesOf(indexFindings([A, B, C], cache, linksTo));
+  const foundClean = indexFindings([A], cache, linksTo).length;
+  const callsAfter1 = calls;
+  const run2 = await checkIndex([A, B], { ask, cache, limit: 100, now: 1e12 + 1000 });
+  const callsAfter2 = calls;
+  const run3 = await checkIndex([A, B], { ask, cache, limit: 1, now: 1e12 + 8 * 86400000 });
+  const indexChecks = [
+    ["a page Google returns is in", indexVerdict(200, api[A].json).inIndex === true],
+    ["a page Google returns nothing for is out", indexVerdict(200, api[B].json).inIndex === false],
+    ["a quota error is unknown, never out", indexVerdict(429, api[C].json).inIndex === null && indexVerdict(429, api[C].json).quota],
+    ["a bad key is unknown, never out", indexVerdict(400, { error: { status: "INVALID_ARGUMENT" } }).inIndex === null],
+    ["the run stops at the quota error and counts what is left", run1.asked === 3 && run1.stopped?.quota && run1.left === 1],
+    ["only the page that is out is reported, with the page linking to it", found === `index@${B},link-to-unindexed@${B}`],
+    ["pages all in the index report nothing", foundClean === 0],
+    ["cached answers are not asked again", run2.asked === 0 && callsAfter2 === callsAfter1],
+    ["stale answers are asked again, within the daily limit", run3.asked === 1 && run3.left === 1],
+    ["nothing is asked after the quota runs out", (await checkIndex([C, S + "/d"], { ask: async (u) => api[u] ?? api[A], cache: {}, limit: 100, now: 1e12 })).asked === 1],
+  ];
+  for (const [label, ok] of indexChecks) if (!ok) problems.push(`index control failed: ${label}`);
+
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -433,6 +466,69 @@ export function compareAsBots(browser, bot) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Main-index signal (--index-check). Idea and method: Max Aulne. A link to a page Google never
+// serves spends signal on a page that cannot answer a query. A Programmable Search Engine query
+// `site:<url>` that returns nothing is a strong hint the page is not in the index Google serves
+// from. It is a SIGNAL, not proof: Google does not publish which pages sit in a secondary index.
+// Results are cached in a file, so the free 100 queries a day cover a big site over several days.
+// ---------------------------------------------------------------------------------------------
+
+export const INDEX_TTL_DAYS = 7;
+
+/** One API answer -> true (Google returns it), false (returns nothing), null (could not tell). */
+export function indexVerdict(status, json) {
+  if (status !== 200 || !json || json.error) {
+    const code = json?.error?.errors?.[0]?.reason || json?.error?.status;
+    const reason = [code, json?.error?.message].filter(Boolean).join(": ") || `HTTP ${status}`;
+    const quota = status === 429 || /dailyLimitExceeded|rateLimitExceeded|quotaExceeded|RESOURCE_EXHAUSTED/i.test(reason);
+    return { inIndex: null, quota, reason };
+  }
+  const total = Number(json.searchInformation?.totalResults ?? 0);
+  return { inIndex: total > 0 || (json.items?.length ?? 0) > 0, quota: false };
+}
+
+/** Asks for every URL not fresh in `cache`, at most `limit` new queries; stops on the first quota or
+ *  key error. `ask(url) -> { status, json }`. Returns how many it asked and how many are left. */
+export async function checkIndex(urls, { ask, cache, limit, now = Date.now() }) {
+  const fresh = (e) => e && e.inIndex !== null && now - e.checkedAt < INDEX_TTL_DAYS * 86400000;
+  const todo = urls.filter((u) => !fresh(cache[u]));
+  let asked = 0, stopped = null;
+  for (const u of todo) {
+    if (asked >= limit) break;
+    const r = await ask(u);
+    asked++;
+    const v = indexVerdict(r.status, r.json);
+    if (v.inIndex === null) { stopped = v; break; }
+    cache[u] = { inIndex: v.inIndex, checkedAt: now };
+  }
+  const left = urls.filter((u) => !fresh(cache[u])).length;
+  return { asked, left, stopped };
+}
+
+/** Pure: findings from the cache. `linksTo` maps a sitemap URL to the sitemap pages linking to it. */
+export function indexFindings(urls, cache, linksTo) {
+  const out = [];
+  for (const u of urls) {
+    if (cache[u]?.inIndex !== false) continue; // unknown is not "out": say nothing
+    out.push({ level: "WARN", code: "index", url: u, msg: "Google's search API returns nothing for site: this URL, a sign it is not in the index Google serves from (check it in Search Console)" });
+    const from = (linksTo.get(u) || []).filter((s) => s !== u);
+    if (from.length) out.push({ level: "WARN", code: "link-to-unindexed", url: u,
+      msg: `${from.length} page(s) link here although Google doesn't return it, e.g. ${from.slice(0, 3).join(", ")}. Improve this page or point those links at one that ranks` });
+  }
+  return out;
+}
+
+async function askGoogle(url, key, cx) {
+  const q = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(key)}&cx=${encodeURIComponent(cx)}&num=1&q=${encodeURIComponent("site:" + url)}`;
+  try {
+    const r = await fetch(q, { signal: AbortSignal.timeout(20000) });
+    return { status: r.status, json: await r.json().catch(() => null) };
+  } catch (e) {
+    return { status: 0, json: { error: { status: e?.cause?.code || e?.name || "fetch failed" } } };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------------------------
 
@@ -452,7 +548,7 @@ async function main() {
 
   const input = process.argv[2];
   if (!input || input.startsWith("--")) {
-    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot]");
+    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot] [--index-check [--index-limit 100] [--index-cache file]]");
     return input ? 2 : 0;
   }
   const base = new URL(/^https?:\/\//.test(input) ? input : "https://" + input).origin;
@@ -488,6 +584,34 @@ async function main() {
     const pairs = await mapLimit(ok, conc, async (p) => [p.url, await get(p.url, { ua: BROWSER_UA }), await get(p.url, { ua: GOOGLEBOT_UA })]);
     for (const [url, b, g] of pairs) for (const f of compareAsBots(b, g)) findings.push({ ...f, url });
     notes.push(`--googlebot: ${ok.length} page(s) compared as a browser and as Googlebot`);
+  }
+
+  // --index-check: which sitemap pages Google's search API returns, and links that point at the rest.
+  if (process.argv.includes("--index-check")) {
+    const key = process.env.GOOGLE_CSE_KEY, cx = process.env.GOOGLE_CSE_CX;
+    if (!key || !cx) {
+      console.log("\n--index-check needs two environment variables: GOOGLE_CSE_KEY (an API key with the Custom Search API on) and GOOGLE_CSE_CX (your search engine ID). See the README.");
+      return 2;
+    }
+    const { readFileSync, writeFileSync } = await import("node:fs");
+    const ci = process.argv.indexOf("--index-cache");
+    const cachePath = ci === -1 ? "served-seo-index-cache.json" : process.argv[ci + 1];
+    let cache = {};
+    try { cache = JSON.parse(readFileSync(cachePath, "utf8")); } catch { /* first run: no cache file yet */ }
+    const ok = pages.filter((p) => p.status === 200 && p.isHtml).map((p) => normalize(p.url));
+    const r = await checkIndex(ok, { ask: (u) => askGoogle(u, key, cx), cache, limit: arg("--index-limit", 100) });
+    writeFileSync(cachePath, JSON.stringify(cache, null, 1));
+    const linksTo = new Map();
+    const okSet = new Set(ok);
+    for (const p of pages) {
+      if (p.status !== 200 || !p.isHtml) continue;
+      for (const a of new Set(readPage(p).anchors)) if (okSet.has(a)) linksTo.set(a, [...(linksTo.get(a) || []), normalize(p.url)]);
+    }
+    findings.push(...indexFindings(ok, cache, linksTo));
+    const known = ok.filter((u) => cache[u] && cache[u].inIndex !== null);
+    notes.push(`--index-check: ${known.filter((u) => cache[u].inIndex).length} of ${known.length} checked page(s) returned by Google's search API (${r.asked} asked this run, cache: ${cachePath})`);
+    if (r.stopped) notes.push(`--index-check stopped: ${r.stopped.quota ? "daily quota used up" : "the API said " + String(r.stopped.reason).replaceAll(key, "***").replace(/\.+$/, "")}. Run it again ${r.stopped.quota ? "tomorrow" : "once that is fixed"}: cached pages are not asked again`);
+    if (r.left) notes.push(`--index-check: ${r.left} page(s) not checked yet; the next run continues from the cache`);
   }
 
   // Internal links that are not in the sitemap, and hreflang targets that were not fetched.
