@@ -39,32 +39,49 @@ el Google de verdad esté bloqueado. (Idea de Samuel Ting.)
 
 **¿Estás enlazando a páginas que Google nunca enseña?** (Idea y método de Max Aulne.) Un enlace
 interno a una página que Google no sirve gasta señal en una página que no puede responder a ninguna
-búsqueda. Con `--index-check` le pide al Programmable Search Engine de Google `site:<url>` para cada
-página del sitemap que funciona. Una página que no devuelve nada es un WARN, y también lo son las
-páginas del sitemap que la enlazan, para que sepas qué enlaces mover o qué página mejorar primero.
-Se prepara una vez:
+búsqueda. La forma de Max no necesita clave ni API:
 
-1. Crea un buscador en [programmablesearchengine.google.com](https://programmablesearchengine.google.com)
-   con tu web como fuente y copia su ID (el `cx`).
-2. En Google Cloud, activa la Custom Search API y crea una clave de API.
-3. Pon las dos en variables de entorno, nunca en la línea de comandos, y ejecútalo:
+1. Crea un buscador en [programmablesearchengine.google.com](https://programmablesearchengine.google.com/controlpanel/create)
+   y copia su ID (el `cx`). Tiene una página pública de búsqueda: `https://cse.google.com/cse?cx=tu-cx`.
+2. Ejecútalo con `--index-links`:
+
+```
+node served-seo-check.mjs https://tu-web.com --index-links --cx tu-cx
+```
+
+Escribe `served-seo-index-links.html` (o el nombre que pongas detrás de `--index-links`): un enlace
+por cada página del sitemap que funciona, que abre tu buscador ya buscando `site:` esa página, con
+cuántas páginas de tu web la enlazan. Las más enlazadas van primero, porque una página a la que nadie
+enlaza no te cuesta señal. Si la dirección exacta no sale en los resultados, Google seguramente no la
+sirve desde su índice principal: mejora esa página o lleva sus enlaces a una que sí salga. `site:`
+también encuentra las páginas que cuelgan de una dirección (la portada del blog encuentra sus
+artículos), así que busca la dirección exacta. Arriba hay además un enlace a `site:` toda tu web,
+para comparar el número con las páginas de tu sitemap. El script no le pregunta nada a Google: las
+búsquedas las abres tú.
+
+Probado en mi web: `site:` de la web entera da unos 63 resultados para 72 páginas en el sitemap, un
+artículo concreto sale con su dirección exacta, y una dirección inventada da «ningún resultado».
+Límites honestos: Google no publica qué páginas están en un índice secundario, así que «no sale» es
+una señal fuerte, no una prueba; confírmalo en Search Console antes de reescribir una página. Y según
+el post de Max, Google retira la opción de «buscar en toda la web» el 1 de enero de 2027; esto
+funciona igual con tu web como fuente.
+
+**Si tu proyecto de Google Cloud ya tenía acceso a la Custom Search JSON API**, `--index-check` hace
+lo mismo solo, sin abrir nada: pregunta `site:<url>` por la API para cada página, marca como WARN las
+que no devuelven nada y las páginas que las enlazan, y guarda las respuestas 7 días en
+`served-seo-index-cache.json` (`--index-cache fichero`) para que las 100 consultas gratis al día
+cubran una web grande en varias pasadas (`--index-limit 100` es el tope por pasada). La clave y el
+`cx` van en variables de entorno, nunca en la línea de comandos:
 
 ```
 GOOGLE_CSE_KEY=tu-clave GOOGLE_CSE_CX=tu-cx node served-seo-check.mjs https://tu-web.com --index-check
 ```
 
-(En PowerShell, antes: `$env:GOOGLE_CSE_KEY="tu-clave"; $env:GOOGLE_CSE_CX="tu-cx"`.)
-
-El plan gratis da 100 consultas al día. Las respuestas se guardan en `served-seo-index-cache.json`
-(se cambia con `--index-cache fichero`) y valen 7 días, así que una web grande se revisa en varios
-días: lo vuelves a lanzar mañana y sigue donde se quedó. `--index-limit 100` pone el tope por pasada.
-Límites honestos: Google no publica qué páginas están en un índice secundario, así que «no devuelve
-nada» es una señal fuerte, no una prueba; confírmalo en Search Console antes de reescribir una
-página. Un error de cuota o de clave nunca marca una página como fuera: la pasada se para y dice por
-qué. Y según el post de Max, Google retira la opción de «buscar en toda la web» el 1 de enero de
-2027; esto usa la de añadir tu web como fuente.
-
-**Quién puede usarlo todavía:** Google ha cerrado la Custom Search JSON API a clientes nuevos y la apaga el 1 de enero de 2027. Un proyecto creado ahora recibe `403: This project does not have the access to Custom Search JSON API`, y este check lo dice y se para (me pasó con mi propia clave nueva, así que está probado). Si tu proyecto de Google Cloud ya tenía acceso, funciona hasta esa fecha. Google recomienda Vertex AI Search a los nuevos; esta herramienta todavía no lo soporta.
+(En PowerShell, antes: `$env:GOOGLE_CSE_KEY="tu-clave"; $env:GOOGLE_CSE_CX="tu-cx"`.) Google ha
+cerrado esa API a clientes nuevos y la apaga el 1 de enero de 2027: un proyecto creado ahora recibe
+`403: This project does not have the access to Custom Search JSON API`, y este check lo dice y se para
+(me pasó con mi propia clave nueva). Un error de cuota o de clave nunca marca una página como fuera.
+Para casi todo el mundo, `--index-links` es el camino.
 
 ## Qué comprueba
 
@@ -85,6 +102,7 @@ qué. Y según el post de Max, Google retira la opción de «buscar en toda la w
 | WARN | un enlace interno que redirige (con su cadena entera), y 2 o más redirecciones seguidas (idea de Erwin Verbeek) |
 | WARN | con `--googlebot`: un navegador recibe la página y un user agent de Googlebot recibe 401, 403 o 429 |
 | WARN | páginas enlazadas que funcionan pero no están en el sitemap |
+| extra | con `--index-links`: una página HTML con una búsqueda `site:` por página del sitemap, para mirarla tú (idea de Max Aulne) |
 | WARN | con `--index-check`: una página del sitemap para la que la búsqueda de Google no devuelve nada, y las páginas que la enlazan (idea de Max Aulne) |
 
 Una web en un solo idioma no necesita hreflang, así que una página sin él está bien. Solo los
@@ -92,7 +110,7 @@ errores claros son FAIL; lo discutible es WARN, y un PASS con avisos es un estad
 
 ## Por qué te puedes fiar de un PASS
 
-Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 37 fallos
+Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 41 fallos
 sembrados que tiene que encontrar y 3 páginas limpias que tienen que seguir limpias. Una de las
 limpias está escrita como escriben las etiquetas WordPress y el HTML hecho a mano (otro orden,
 otras mayúsculas, otras comillas), porque una comprobación que solo entiende un CMS da errores que

@@ -34,31 +34,49 @@ one you see. One honest limit: it can't prove it is Google, and many hosts block
 Search Console's URL Inspection, not proof that the real Google is blocked. (Idea: Samuel Ting.)
 
 **Are you linking to pages Google never shows?** (Idea and method: Max Aulne.) An internal link to a
-page Google doesn't serve spends signal on a page that can't answer a query. With `--index-check` it
-asks Google's Programmable Search Engine for `site:<url>` for every working sitemap page. A page that
-returns nothing is a WARN, and so is every page in your sitemap that links to it, so you know which
-links to move or which page to improve first. Setup, once:
+page Google doesn't serve spends signal on a page that can't answer a query. Max's way needs no key
+and no API:
 
-1. Create an engine at [programmablesearchengine.google.com](https://programmablesearchengine.google.com)
-   with your site as a source, and copy its ID (the `cx`).
-2. In Google Cloud, turn on the Custom Search API and create an API key.
-3. Put both in environment variables, never on the command line, then run it:
+1. Create a search engine at [programmablesearchengine.google.com](https://programmablesearchengine.google.com/controlpanel/create)
+   and copy its ID (the `cx`). It has a public search page: `https://cse.google.com/cse?cx=your-cx`.
+2. Run it with `--index-links`:
+
+```
+node served-seo-check.mjs https://your-site.com --index-links --cx your-cx
+```
+
+It writes `served-seo-index-links.html` (or the name you put after `--index-links`): one link per
+working sitemap page, which opens your engine already searching `site:` that page, plus how many of
+your pages link to it. The most-linked pages come first, because a page nobody links to costs you no
+signal. If the exact address isn't in the results, Google probably isn't serving it from its main
+index: improve that page, or move its links to one that shows up. `site:` also finds the pages below
+an address (a blog index finds its posts), so look for that exact address. At the top there's also a
+`site:` link for your whole site, to compare the count with your sitemap. The script asks Google
+nothing: you open the searches yourself.
+
+Tested on my own site: `site:` for the whole site gives about 63 results for 72 sitemap pages, a
+single post comes back with its exact address, and a made-up address gives "no results". Honest
+limits: Google doesn't publish which pages sit in a secondary index, so "not there" is a strong sign,
+not proof; confirm a page in Search Console before you rewrite it. And per Max's post, Google is
+retiring the "search the entire web" option on January 1, 2027; this works the same with your site as
+a source.
+
+**If your Google Cloud project already had access to the Custom Search JSON API**, `--index-check`
+does the same on its own, without opening anything: it asks the API for `site:<url>` for every page,
+WARNs about the ones that return nothing and the pages linking to them, and keeps the answers for 7
+days in `served-seo-index-cache.json` (`--index-cache file`) so the 100 free queries a day cover a big
+site over several runs (`--index-limit 100` caps each run). Key and `cx` go in environment variables,
+never on the command line:
 
 ```
 GOOGLE_CSE_KEY=your-key GOOGLE_CSE_CX=your-cx node served-seo-check.mjs https://your-site.com --index-check
 ```
 
-(PowerShell: `$env:GOOGLE_CSE_KEY="your-key"; $env:GOOGLE_CSE_CX="your-cx"` first.)
-
-The free tier gives 100 queries a day. Answers are saved in `served-seo-index-cache.json` (change it
-with `--index-cache file`) and reused for 7 days, so a big site gets checked over several days: run it
-again tomorrow and it carries on where it stopped. `--index-limit 100` caps the queries per run. Honest
-limits: Google doesn't publish which pages sit in a secondary index, so "returns nothing" is a strong
-sign, not proof; confirm a page in Search Console before you rewrite it. A quota or key error never
-marks a page as out: the run just stops and says why. And per Max's post, Google is retiring the
-"search the entire web" option on January 1, 2027; adding your site as a source is what this uses.
-
-**Who can still use it:** Google has closed the Custom Search JSON API to new customers and shuts it down on January 1, 2027. A project created now gets `403: This project does not have the access to Custom Search JSON API`, and this check says so and stops (it happened on my own new key, so it's tested). If your Google Cloud project already had access, it works until then. Google points new users to Vertex AI Search instead; this tool doesn't support it yet.
+(PowerShell: `$env:GOOGLE_CSE_KEY="your-key"; $env:GOOGLE_CSE_CX="your-cx"` first.) Google has closed
+that API to new customers and shuts it down on January 1, 2027: a project created now gets
+`403: This project does not have the access to Custom Search JSON API`, and this check says so and
+stops (it happened on my own new key). A quota or key error never marks a page as out. For almost
+everyone, `--index-links` is the way.
 
 ## What it checks
 
@@ -79,6 +97,7 @@ marks a page as out: the run just stops and says why. And per Max's post, Google
 | WARN | an internal link that redirects (with its whole chain), and 2 or more redirects in a row (idea: Erwin Verbeek) |
 | WARN | with `--googlebot`: a browser gets the page, a Googlebot user agent gets 401, 403 or 429 |
 | WARN | linked pages that work but are not in the sitemap |
+| extra | with `--index-links`: an HTML page with one `site:` search per sitemap page, for you to look at (idea: Max Aulne) |
 | WARN | with `--index-check`: a sitemap page Google's search API returns nothing for, and the pages that link to it (idea: Max Aulne) |
 
 A site in one language does not need hreflang, so pages without it are fine. Only clear errors are
@@ -86,7 +105,7 @@ FAIL; the debatable ones are WARN, so a PASS with warnings is a reasonable state
 
 ## Why you can trust a PASS
 
-Before it looks at your site, the script runs itself on pages that are broken on purpose: 37 planted
+Before it looks at your site, the script runs itself on pages that are broken on purpose: 41 planted
 defects that it must catch, and 3 clean pages that must stay clean. The redirect checks run against a
 small fake server (a 2-hop chain with a relative `Location`, a loop, a chain that ends in a 404), so
 the hop-following itself is tested, not just the verdict. One of the clean pages is

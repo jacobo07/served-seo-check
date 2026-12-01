@@ -13,8 +13,9 @@
 // compares what a browser and a Googlebot user agent receive (idea: Samuel Ting).
 // 1.2: --index-check flags sitemap pages Google's search API doesn't return, and the links that point at them
 // (idea and method: Max Aulne).
+// 1.3: --index-links, Max's own way and no API key: a page of site: searches on your engine's public page.
 
-const VERSION = "1.2.1";
+const VERSION = "1.3.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -322,7 +323,18 @@ export async function runControls() {
   ];
   for (const [label, ok] of indexChecks) if (!ok) problems.push(`index control failed: ${label}`);
 
-  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length, clean: clean.length };
+  // --index-links: the page of search links (no API).
+  const lt = inboundLinks([{ url: A, anchors: [B, B, A, S + "/x"] }, { url: C, anchors: [B] }], [A, B, C]);
+  const html = indexLinksHtml("cx1", S, [A, B, C, S + "/q?a=<b>"], lt);
+  const linkChecks = [
+    ["the search link asks site: the page, without the scheme", cseUrl("cx1", S + "/a b") === "https://cse.google.com/cse?cx=cx1&q=site%3Asite.example%2Fa%20b"],
+    ["inbound links count each linking page once, never itself, only sitemap pages", lt.get(B)?.join() === [A, C].join() && !lt.has(A) && !lt.has(S + "/x")],
+    ["the most-linked page comes first", html.indexOf(">" + B + "<") > 0 && html.indexOf(">" + B + "<") < html.indexOf(">" + A + "<")],
+    ["page addresses are escaped in the HTML", !html.includes("<b>") && html.includes("&lt;b&gt;")],
+  ];
+  for (const [label, ok] of linkChecks) if (!ok) problems.push(`index-links control failed: ${label}`);
+
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -518,6 +530,44 @@ export function indexFindings(urls, cache, linksTo) {
   return out;
 }
 
+// --index-links: Max's own way, no API key. Your Programmable Search Engine has a public search
+// page (cse.google.com/cse?cx=...). This writes one link per sitemap page that opens that page
+// already searching site:<page>; you look at the result yourself. The script asks Google nothing.
+
+/** Pure: the search-page link for one URL (scheme dropped, the form Google's page accepts in `q`). */
+export function cseUrl(cx, url) {
+  return `https://cse.google.com/cse?cx=${encodeURIComponent(cx)}&q=${encodeURIComponent("site:" + url.replace(/^https?:\/\//, ""))}`;
+}
+
+/** Pure: sitemap page -> working sitemap pages linking to it (self-links dropped). */
+export function inboundLinks(pages, ok) {
+  const okSet = new Set(ok), linksTo = new Map();
+  for (const p of pages) for (const a of new Set(p.anchors)) {
+    if (!okSet.has(a) || a === p.url) continue;
+    linksTo.set(a, [...(linksTo.get(a) || []), p.url]);
+  }
+  return linksTo;
+}
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+/** Pure: the page of links. Most-linked pages first: a page nobody links to costs no signal. */
+export function indexLinksHtml(cx, base, ok, linksTo) {
+  const rows = [...ok].sort((a, b) => (linksTo.get(b)?.length || 0) - (linksTo.get(a)?.length || 0) || a.localeCompare(b))
+    .map((u) => { const n = linksTo.get(u)?.length || 0;
+      return `<tr><td><a href="${esc(cseUrl(cx, u))}" target="_blank" rel="noopener">${esc(u)}</a></td><td>${n}</td></tr>`; });
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Is Google showing these pages?</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;max-width:900px;margin:24px auto;padding:0 16px}td{padding:4px 8px;border-bottom:1px solid #ddd;word-break:break-all}th{text-align:left;padding:4px 8px}</style>
+<h1>Is Google showing these pages?</h1>
+<p>Method: Max Aulne. Each link opens your own search engine searching <code>site:</code> that page. <code>site:</code> also finds the pages below an address (a blog index finds its posts), so look for that exact address. If it is not in the results, Google is probably not serving it from its main index: improve that page, or move the links that point at it to a page that shows up. Confirm a page in Search Console before you rewrite it.</p>
+<p>Whole site at once: <a href="${esc(cseUrl(cx, base))}" target="_blank" rel="noopener">site:${esc(base.replace(/^https?:\/\//, ""))}</a> (compare the count with the ${ok.length} working pages in your sitemap).</p>
+<table><tr><th>Sitemap page (opens the search)</th><th>Pages linking to it</th></tr>
+${rows.join("\n")}
+</table>
+`;
+}
+
 async function askGoogle(url, key, cx) {
   const q = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(key)}&cx=${encodeURIComponent(cx)}&num=1&q=${encodeURIComponent("site:" + url)}`;
   try {
@@ -548,7 +598,7 @@ async function main() {
 
   const input = process.argv[2];
   if (!input || input.startsWith("--")) {
-    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot] [--index-check [--index-limit 100] [--index-cache file]]");
+    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot] [--index-links [file] [--cx your-engine-id]] [--index-check [--index-limit 100] [--index-cache file]]");
     return input ? 2 : 0;
   }
   const base = new URL(/^https?:\/\//.test(input) ? input : "https://" + input).origin;
@@ -586,6 +636,24 @@ async function main() {
     notes.push(`--googlebot: ${ok.length} page(s) compared as a browser and as Googlebot`);
   }
 
+  // --index-links: a page of site: searches on your own engine's public page. Asks Google nothing.
+  const li = process.argv.indexOf("--index-links");
+  if (li !== -1) {
+    const xi = process.argv.indexOf("--cx");
+    const cx = xi === -1 ? process.env.GOOGLE_CSE_CX : process.argv[xi + 1];
+    if (!cx || cx.startsWith("--")) {
+      console.log("\n--index-links needs your search engine ID: --cx your-id (or GOOGLE_CSE_CX). Create the engine at programmablesearchengine.google.com; see the README.");
+      return 2;
+    }
+    const next = process.argv[li + 1];
+    const out = next && !next.startsWith("--") ? next : "served-seo-index-links.html";
+    const { writeFileSync } = await import("node:fs");
+    const okPages = pages.filter((p) => p.status === 200 && p.isHtml);
+    const ok = okPages.map((p) => normalize(p.url));
+    writeFileSync(out, indexLinksHtml(cx, base, ok, inboundLinks(okPages.map((p) => ({ url: normalize(p.url), anchors: readPage(p).anchors })), ok)));
+    notes.push(`--index-links: wrote ${out}, one site: search per working sitemap page (${ok.length}), most-linked first. Open it in your browser`);
+  }
+
   // --index-check: which sitemap pages Google's search API returns, and links that point at the rest.
   if (process.argv.includes("--index-check")) {
     const key = process.env.GOOGLE_CSE_KEY, cx = process.env.GOOGLE_CSE_CX;
@@ -601,12 +669,7 @@ async function main() {
     const ok = pages.filter((p) => p.status === 200 && p.isHtml).map((p) => normalize(p.url));
     const r = await checkIndex(ok, { ask: (u) => askGoogle(u, key, cx), cache, limit: arg("--index-limit", 100) });
     writeFileSync(cachePath, JSON.stringify(cache, null, 1));
-    const linksTo = new Map();
-    const okSet = new Set(ok);
-    for (const p of pages) {
-      if (p.status !== 200 || !p.isHtml) continue;
-      for (const a of new Set(readPage(p).anchors)) if (okSet.has(a)) linksTo.set(a, [...(linksTo.get(a) || []), normalize(p.url)]);
-    }
+    const linksTo = inboundLinks(pages.filter((p) => p.status === 200 && p.isHtml).map((p) => ({ url: normalize(p.url), anchors: readPage(p).anchors })), ok);
     findings.push(...indexFindings(ok, cache, linksTo));
     const known = ok.filter((u) => cache[u] && cache[u].inIndex !== null);
     notes.push(`--index-check: ${known.filter((u) => cache[u].inIndex).length} of ${known.length} checked page(s) returned by Google's search API (${r.asked} asked this run, cache: ${cachePath})`);
