@@ -58,6 +58,8 @@ sign, not proof; confirm a page in Search Console before you rewrite it. A quota
 marks a page as out: the run just stops and says why. And per Max's post, Google is retiring the
 "search the entire web" option on January 1, 2027; adding your site as a source is what this uses.
 
+**Who can still use it:** Google has closed the Custom Search JSON API to new customers and shuts it down on January 1, 2027. A project created now gets `403: This project does not have the access to Custom Search JSON API`, and this check says so and stops (it happened on my own new key, so it's tested). If your Google Cloud project already had access, it works until then. Google points new users to Vertex AI Search instead; this tool doesn't support it yet.
+
 ## What it checks
 
 | Level | What |

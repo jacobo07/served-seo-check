@@ -64,6 +64,8 @@ página. Un error de cuota o de clave nunca marca una página como fuera: la pas
 qué. Y según el post de Max, Google retira la opción de «buscar en toda la web» el 1 de enero de
 2027; esto usa la de añadir tu web como fuente.
 
+**Quién puede usarlo todavía:** Google ha cerrado la Custom Search JSON API a clientes nuevos y la apaga el 1 de enero de 2027. Un proyecto creado ahora recibe `403: This project does not have the access to Custom Search JSON API`, y este check lo dice y se para (me pasó con mi propia clave nueva, así que está probado). Si tu proyecto de Google Cloud ya tenía acceso, funciona hasta esa fecha. Google recomienda Vertex AI Search a los nuevos; esta herramienta todavía no lo soporta.
+
 ## Qué comprueba
 
 | Nivel | Qué |

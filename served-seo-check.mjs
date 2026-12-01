@@ -14,7 +14,7 @@
 // 1.2: --index-check flags sitemap pages Google's search API doesn't return, and the links that point at them
 // (idea and method: Max Aulne).
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -611,6 +611,8 @@ async function main() {
     const known = ok.filter((u) => cache[u] && cache[u].inIndex !== null);
     notes.push(`--index-check: ${known.filter((u) => cache[u].inIndex).length} of ${known.length} checked page(s) returned by Google's search API (${r.asked} asked this run, cache: ${cachePath})`);
     if (r.stopped) notes.push(`--index-check stopped: ${r.stopped.quota ? "daily quota used up" : "the API said " + String(r.stopped.reason).replaceAll(key, "***").replace(/\.+$/, "")}. Run it again ${r.stopped.quota ? "tomorrow" : "once that is fixed"}: cached pages are not asked again`);
+    if (r.stopped && /does not have the access/i.test(String(r.stopped.reason)))
+      notes.push("--index-check: Google closed the Custom Search JSON API to new customers; only projects that already had access can use it, until January 1, 2027. See the README");
     if (r.left) notes.push(`--index-check: ${r.left} page(s) not checked yet; the next run continues from the cache`);
   }
 
