@@ -88,7 +88,7 @@ everyone, `--index-links` is the way.
 | FAIL | a sitemap page marked `noindex` (meta tag or `X-Robots-Tag` header) |
 | FAIL | no `<title>`, or more than one |
 | FAIL | more than one meta description |
-| FAIL | more than one canonical, or a canonical that points to a different page |
+| FAIL | more than one canonical, or a canonical that points to a different page; then it follows that page and says if it redirects, sends you back to this page, loops or errors (idea: claude-seo; asked for by Erwin Verbeek) |
 | FAIL | hreflang: an invalid language code, a set that does not include the page itself, the same language pointing to two pages, or a translation that does not point back |
 | FAIL | a JSON-LD block that does not parse |
 | FAIL | an internal link that answers 4xx or 5xx |
@@ -108,7 +108,7 @@ FAIL; the debatable ones are WARN, so a PASS with warnings is a reasonable state
 
 ## Why you can trust a PASS
 
-Before it looks at your site, the script runs itself on pages that are broken on purpose: 62 planted
+Before it looks at your site, the script runs itself on pages that are broken on purpose: 69 planted
 defects that it must catch, and 3 clean pages that must stay clean. The redirect checks run against a
 small fake server (a 2-hop chain with a relative `Location`, a loop, a chain that ends in a 404), so
 the hop-following itself is tested, not just the verdict. One of the clean pages is

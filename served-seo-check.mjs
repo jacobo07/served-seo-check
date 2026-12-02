@@ -17,8 +17,10 @@
 // 1.4: page and host checks ported from claude-seo by Daniel Agrici (MIT, github.com/AgriciDaniel/claude-seo):
 // lang, viewport, charset, meta refresh, og:url, image alt, mixed content, nofollow, filler text,
 // http->https and www/bare host. Rewritten here with no dependencies; the ideas and the list are his.
+// 1.5: a canonical that names another page is followed, and the FAIL says if it redirects, loops back to
+// the page, or errors (claude-seo's canonical probe; asked for by Erwin Verbeek).
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -302,6 +304,8 @@ export async function runControls() {
     [S + "/y"]: { status: 308, location: S + "/x" },
     [S + "/gone"]: { status: 301, location: S + "/missing" },
     [S + "/missing"]: { status: 404 },
+    [S + "/back"]: { status: 301, location: S + "/page" },
+    [S + "/page"]: { status: 200 },
   };
   const fake = async (u) => server[u] ?? { status: 404 };
   const codes = (ch) => chainProblems(ch).map((p) => `${p.level}:${p.code}`).join(",");
@@ -315,6 +319,23 @@ export async function runControls() {
     ["the chain is shown in the sitemap redirect finding", analyze([{ ...nextStyle("/old", { status: 301, location: "/mid" }), chain: long }]).some((f) => f.code === "redirect" && f.msg.includes(S + "/mid") && f.msg.includes("(200)"))],
   ];
   for (const [label, ok] of chainChecks) if (!ok) problems.push(`redirect chain control failed: ${label}`);
+
+  // Canonical probe: where a canonical that names another page really lands.
+  const cn = async (target, page = S + "/page") => canonicalNote(page, await traceChain(target, fake));
+  const probed = nextStyle("/page", { noAlt: true, canon: S + "/back" });
+  const probedFindings = analyze([probed]);
+  const probedCount = await probeCanonicals([probed], probedFindings, fake);
+  const selfCanon = nextStyle("/new", { noAlt: true });
+  const canonChecks = [
+    ["a canonical to a page that answers 200 adds nothing", (await cn(S + "/new")) === ""],
+    ["a canonical that redirects says so, with the chain", (await cn(S + "/old")).includes("redirects (") && (await cn(S + "/old")).includes(S + "/new")],
+    ["a canonical that redirects back to the page is called out", (await cn(S + "/back")).includes("back to this page")],
+    ["a canonical in a redirect loop is called out", (await cn(S + "/x")).startsWith("; and that URL redirects in a loop")],
+    ["a canonical that answers 404 says so", (await cn(S + "/missing")).includes("HTTP 404")],
+    ["the note lands on that page's canonical FAIL", probedCount === 1 && probedFindings.some((f) => f.code === "canonical" && f.msg.includes("back to this page"))],
+    ["a page whose canonical is itself is not followed", (await probeCanonicals([selfCanon], [], fake)) === 0],
+  ];
+  for (const [label, ok] of canonChecks) if (!ok) problems.push(`canonical probe control failed: ${label}`);
 
   // Browser vs Googlebot.
   const page = (o) => ({ ...nextStyle("/a", { noAlt: true, ...o }), url: S + "/a" });
@@ -406,7 +427,7 @@ export async function runControls() {
   ];
   for (const [label, ok] of linkChecks) if (!ok) problems.push(`index-links control failed: ${label}`);
 
-  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length + portedChecks.length, clean: clean.length };
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length + portedChecks.length + canonChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -507,6 +528,37 @@ export function describeChain(chain) {
 }
 
 /** What is wrong with a chain beyond "it redirects". A single redirect to a working page: nothing. */
+/** Where a canonical that names another page really lands. Idea: claude-seo's canonical probe (Daniel
+ *  Agrici, MIT); asked for by Erwin Verbeek. "" when the target answers 200 straight away. */
+export function canonicalNote(pageUrl, chain) {
+  const last = chain.hops[chain.hops.length - 1];
+  const redirects = chain.hops.filter((h) => h.status >= 300 && h.status < 400).length;
+  if (chain.loop) return `; and that URL redirects in a loop (${describeChain(chain)})`;
+  if (redirects && normalize(last.url) === normalize(pageUrl))
+    return "; and that URL redirects back to this page, so the page and its canonical point at each other: make the canonical name the URL that is actually served";
+  if (redirects) return `; and that URL redirects (${describeChain(chain)}): a canonical should name the final URL`;
+  if (!last.status) return `; and that URL could not be fetched (${last.error || "no answer"})`;
+  if (last.status >= 400) return `; and that URL answers HTTP ${last.status}`;
+  return "";
+}
+
+/** Follows each same-site canonical that names another page (at most `limit`) and adds where it lands
+ *  to that page's canonical FAIL. Returns how many it followed. */
+export async function probeCanonicals(pages, findings, fetchOne, limit = 50) {
+  let n = 0;
+  for (const p of pages) {
+    if (p.status !== 200 || !p.isHtml) continue;
+    const c = readPage(p).canonicals;
+    if (c.length !== 1 || !c[0] || c[0] === normalize(p.url) || !sameSite(c[0], p.url)) continue;
+    if (n >= limit) break;
+    n++;
+    const note = canonicalNote(p.url, await traceChain(c[0], fetchOne));
+    const f = findings.find((x) => x.code === "canonical" && x.level === "FAIL" && x.url === p.url);
+    if (note && f) f.msg += note;
+  }
+  return n;
+}
+
 export function chainProblems(chain) {
   const out = [];
   const redirects = chain.hops.filter((h) => h.status >= 300 && h.status < 400).length;
@@ -720,6 +772,8 @@ async function main() {
   const isRedirect = (p) => p.status >= 300 && p.status < 400;
   await mapLimit(pages.filter(isRedirect), conc, async (p) => { p.chain = await traceChain(p.url, (u) => get(u)); });
   const findings = analyze(pages);
+  const followed = await probeCanonicals(pages, findings, (u) => get(u));
+  if (followed) notes.push(`${followed} canonical(s) naming another page followed to where they land`);
   if (/^https:/i.test(base)) {
     const host = new URL(base).hostname, other = host.startsWith("www.") ? host.slice(4) : "www." + host;
     const [h, w] = await Promise.all([get(`http://${host}/`), get(`https://${other}/`)]);

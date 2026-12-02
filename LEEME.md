@@ -93,7 +93,7 @@ Para casi todo el mundo, `--index-links` es el camino.
 | FAIL | una página del sitemap marcada `noindex` (etiqueta meta o cabecera `X-Robots-Tag`) |
 | FAIL | sin `<title>`, o con más de uno |
 | FAIL | más de una meta description |
-| FAIL | más de un canonical, o un canonical que apunta a otra página |
+| FAIL | más de un canonical, o un canonical que apunta a otra página; entonces sigue esa página y dice si redirige, te devuelve a esta, entra en bucle o da error (idea de claude-seo; lo pidió Erwin Verbeek) |
 | FAIL | hreflang: un código de idioma no válido, un conjunto que no incluye a la propia página, el mismo idioma apuntando a dos páginas, o una traducción que no apunta de vuelta |
 | FAIL | un bloque JSON-LD que no se puede leer |
 | FAIL | un enlace interno que responde 4xx o 5xx |
@@ -113,7 +113,7 @@ errores claros son FAIL; lo discutible es WARN, y un PASS con avisos es un estad
 
 ## Por qué te puedes fiar de un PASS
 
-Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 62 fallos
+Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 69 fallos
 sembrados que tiene que encontrar y 3 páginas limpias que tienen que seguir limpias. Una de las
 limpias está escrita como escriben las etiquetas WordPress y el HTML hecho a mano (otro orden,
 otras mayúsculas, otras comillas), porque una comprobación que solo entiende un CMS da errores que
