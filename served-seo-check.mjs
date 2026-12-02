@@ -19,8 +19,12 @@
 // http->https and www/bare host. Rewritten here with no dependencies; the ideas and the list are his.
 // 1.5: a canonical that names another page is followed, and the FAIL says if it redirects, loops back to
 // the page, or errors (claude-seo's canonical probe; asked for by Erwin Verbeek).
+// 1.6: nine checks from AI SEO Rainmakers members, each credited where it runs: robots.txt (Aaron Agius,
+// Mark Woodcock, Horia Basca), sitemap lastmod and text before JavaScript (Erwin Verbeek, Aaron Agius),
+// FAQ schema the page doesn't show (Martin Andrew), dead sameAs (Andy Nelson), x-default (Charles
+// Floate), --ai-bots (Edvin Berggren) and --old-urls (Sanel Delic).
 
-const VERSION = "1.5.0";
+const VERSION = "1.6.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -185,6 +189,7 @@ export function analyze(pages) {
     if (r.robots.some((c) => hasToken(c, "nofollow")) || hasToken(p.xrobots, "nofollow"))
       add("WARN", "nofollow", p.url, "tells search engines not to follow any link on this page (nofollow)");
     if (r.filler) add("WARN", "filler-text", p.url, "template filler text on the live page");
+    for (const f of communityPageFindings(p)) out.push(f);
 
     if (r.alternates.length) {
       const langs = {};
@@ -214,6 +219,7 @@ export function analyze(pages) {
       if (!Object.values(back).includes(url)) add("FAIL", "hreflang", url, `hreflang ${lang} -> ${target} does not point back`);
     }
   }
+  out.push(...xDefaultFindings(pages));
   return out;
 }
 
@@ -231,7 +237,7 @@ function nextStyle(path, o = {}) {
     (o.noDesc ? "" : `<meta name="description" content="${o.desc ?? "about " + path}"/>`) +
     (o.robots ? `<meta name="robots" content="${o.robots}"/>` : "") +
     (o.canons ?? [o.canon ?? url]).map((c) => `<link rel="canonical" href="${c}"/>`).join("") +
-    (o.noAlt ? "" : `<link rel="alternate" hrefLang="es" href="${es}"/><link rel="alternate" hrefLang="en" href="${en}"/>`) +
+    (o.noAlt ? "" : `<link rel="alternate" hrefLang="es" href="${es}"/><link rel="alternate" hrefLang="en" href="${en}"/>` + (o.noXd ? "" : `<link rel="alternate" hrefLang="x-default" href="${en}"/>`)) +
     (o.badLang ? `<link rel="alternate" hrefLang="${o.badLang}" href="${url}"/>` : "") +
     (o.ld ? `<script type="application/ld+json">${o.ld}</script>` : "");
   return { url, status: o.status ?? 200, location: o.location, xrobots: o.xrobots ?? "", isHtml: true,
@@ -251,6 +257,7 @@ function wordpressStyle(path, otherPath) {
 <link href='${url}' rel='canonical' />
 <link hreflang="${lang.toUpperCase()}" href="${url}" rel="alternate">
 <link href=${S + otherPath} rel=alternate hreflang=${other}>
+<link rel=alternate hreflang=x-default href=${S + "/en" + path.slice(3)}>
 <script>var s = "<h1>not a heading</h1>";</script>
 </head><body><H1 class="entry-title">Hello</H1></body></html>`;
   return { url, status: 200, html, xrobots: "", isHtml: true };
@@ -288,7 +295,7 @@ export async function runControls() {
     if (!fails(pages).some((f) => f.code === code)) problems.push(`planted defect went unreported: ${label}`);
   }
   const wp = readPage(wordpressStyle("/es/b", "/en/b"));
-  if (wp.alternates.length !== 2 || wp.titles.length !== 1 || wp.h1 !== 1) problems.push("WordPress-style page was not read correctly");
+  if (wp.alternates.length !== 3 || wp.titles.length !== 1 || wp.h1 !== 1) problems.push("WordPress-style page was not read correctly");
   // The shape a real host sent instead of its sitemap (2026-11-29): HTTP 202, a tiny page that refreshes.
   const challenge = { status: 202, html: '<html><head><link rel="icon" href="data:;"><meta http-equiv="refresh" content="0;/.well-known/x"></head></html>' };
   if (!looksLikeChallenge(challenge)) problems.push("bot-protection page was not recognised");
@@ -306,6 +313,7 @@ export async function runControls() {
     [S + "/missing"]: { status: 404 },
     [S + "/back"]: { status: 301, location: S + "/page" },
     [S + "/page"]: { status: 200 },
+    [S + "/removed"]: { status: 410 },
   };
   const fake = async (u) => server[u] ?? { status: 404 };
   const codes = (ch) => chainProblems(ch).map((p) => `${p.level}:${p.code}`).join(",");
@@ -380,6 +388,53 @@ export async function runControls() {
   ];
   for (const [label, ok] of indexChecks) if (!ok) problems.push(`index control failed: ${label}`);
 
+  // Community tips (Rainmakers): each defect reported, each look-alike left alone.
+  const R1 = "User-agent: *\nDisallow: /private\nAllow: /private/ok\n\nUser-agent: OAI-SearchBot\nDisallow: /\n";
+  const g1 = parseRobots(R1);
+  const own = parseRobots("User-agent: *\nDisallow: /\n\nUser-agent: OAI-SearchBot\nAllow: /\n");
+  const rc = (txt, urls) => robotsFindings(S, txt, urls).map((f) => `${f.code}@${f.url.replace(S, "")}`).sort().join(",");
+  const lm = (dates) => lastmodFindings(dates.map((d, i) => ({ loc: `${S}/p${i}`, lastmod: d })), Date.parse("2026-12-01T00:00:00Z")).length;
+  const same10 = Array(10).fill("2026-11-30T10:00:00Z");
+  const diff10 = same10.map((_, i) => `2026-11-${String(10 + i).padStart(2, "0")}`);
+  const cp = (html) => communityPageFindings({ url: S + "/a", html }).map((f) => f.code).join(",");
+  const faq = (q) => `<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"${q}","acceptedAnswer":{"@type":"Answer","text":"x"}}]}]}</script>`;
+  const article = "<p>" + "word ".repeat(60) + "</p>";
+  const orgPage = { ...nextStyle("/a", { noAlt: true, ld: '{"@type":"Organization","sameAs":["https://x.example/a","https://x.example/b","https://x.example/a"]}' }) };
+  const oc = async (u) => oldUrlFindings(await traceChain(u, fake)).map((f) => f.level).join(",");
+  const ai = (b, g) => compareAsAiBot(b, g, "OAI-SearchBot").map((f) => f.code).join(",");
+  const ok200 = { status: 200, html: nextStyle("/a").html };
+  const communityChecks = [
+    ["robots.txt: a page under a Disallow is blocked for Googlebot", !robotsAllows(g1, "Googlebot", "/private/x")],
+    ["robots.txt: the longer Allow wins", robotsAllows(g1, "Googlebot", "/private/ok/1")],
+    ["robots.txt: a bot with its own group ignores the * rules (Horia Basca)", robotsAllows(own, "OAI-SearchBot", "/x") && !robotsAllows(own, "Googlebot", "/x") && robotsAllows(parseRobots("User-agent: *\nDisallow: /private\n\nUser-agent: OAI-SearchBot\nAllow: /\n"), "OAI-SearchBot", "/private/x")],
+    ["robots.txt: * and $ are read as patterns", !robotsAllows(parseRobots("User-agent: *\nDisallow: /*.pdf$\n"), "Googlebot", "/a.pdf") && robotsAllows(parseRobots("User-agent: *\nDisallow: /*.pdf$\n"), "Googlebot", "/a.pdf?x=1")],
+    ["robots.txt: an empty Disallow allows everything", robotsAllows(parseRobots("User-agent: *\nDisallow:\n"), "Googlebot", "/a")],
+    ["robots.txt: two User-agent lines share one group", !robotsAllows(parseRobots("User-agent: PerplexityBot\nUser-agent: SomeBot\nDisallow: /\n"), "PerplexityBot", "/")],
+    ["a blocked sitemap page is a FAIL and a blocked AI search bot a WARN", rc(R1, [S + "/private/x", S + "/a"]) === "ai-search-blocked@/robots.txt,robots-blocked@/private/x"],
+    ["blocking only a training crawler (GPTBot) is not reported", rc("User-agent: GPTBot\nDisallow: /\n", [S + "/a"]) === ""],
+    ["no robots.txt (404) reports nothing, an unreadable one neither", rc("", [S + "/a"]) === "" && rc(null, [S + "/a"]) === ""],
+    ["lastmod: the same date on every page is a WARN", lm(same10) === 1],
+    ["lastmod: different dates are fine", lm(diff10) === 0],
+    ["lastmod: a date in the future is a WARN", lm(["2027-05-01"]) === 1],
+    ["text only after JavaScript (empty app root) is a WARN", cp('<html><body><div id="root"></div><script src="/a.js"></script></body></html>') === "js-only"],
+    ["text only after JavaScript (noscript asks for it) is a WARN", cp('<html><body><noscript>You need to enable JavaScript to run this app.</noscript><div id="x"></div></body></html>') === "js-only"],
+    ["a short server-rendered page with scripts is fine", cp('<html><body><div id="__next"><h1>Contact</h1><p>Call us today</p></div><script src="/a.js"></script></body></html>') === ""],
+    ["an FAQ question missing from the page is a WARN, even inside @graph", cp("<html><body>" + article + faq("How much does a website cost?") + "</body></html>") === "schema-not-on-page"],
+    ["an FAQ question on the page (other case and punctuation) is fine", cp("<html><body><h2>how much does a website cost</h2>" + article + faq("How much does a website cost?") + "</body></html>") === ""],
+    ["hreflang without x-default is one WARN for the site", analyze([nextStyle("/es/a", { noXd: true }), nextStyle("/en/a", { noXd: true })]).filter((f) => f.code === "hreflang-x-default").length === 1],
+    ["sameAs links are collected once each", sameAsUrls([orgPage]).size === 2],
+    ["a sameAs that answers 404 is a WARN; 403 and 200 are not", sameAsFindings([["https://x.example/a", S + "/a", { status: 404 }], ["https://x.example/b", S + "/a", { status: 403 }], ["https://x.example/c", S + "/a", { status: 200 }]]).length === 1],
+    ["old URL that 301s once to a live page is fine", (await oc(S + "/one")) === ""],
+    ["old URL behind 2 redirects is a WARN", (await oc(S + "/old")) === "WARN"],
+    ["old URL that ends in a 404, directly or after redirects, is a FAIL", (await oc(S + "/missing")) === "FAIL" && (await oc(S + "/gone")) === "FAIL"],
+    ["old URL in a redirect loop is a FAIL", (await oc(S + "/x")) === "FAIL"],
+    ["old URL answering 410 is a WARN, not a FAIL", (await oc(S + "/removed")) === "WARN"],
+    ["an AI bot refused where a browser gets 200 is a WARN", ai(ok200, { status: 403, html: "" }) === "ai-bot-blocked"],
+    ["an AI bot handed a challenge page is a WARN", ai(ok200, { status: 200, html: '<html><head><meta http-equiv="refresh" content="0;/c"></head></html>' }) === "ai-bot-blocked"],
+    ["the same page for a browser and an AI bot is fine, and a page a browser can't get is not judged", ai(ok200, ok200) === "" && ai({ status: 403, html: "" }, { status: 403, html: "" }) === ""],
+  ];
+  for (const [label, ok] of communityChecks) if (!ok) problems.push(`community check control failed: ${label}`);
+
   // Ported from claude-seo: one page per defect, and the look-alikes that must stay clean.
   const pg = (o, edit) => { const x = nextStyle("/a", { noAlt: true, ...o }); return { ...x, html: edit(x.html) }; };
   const warnsOf = (p) => analyze([p]).map((f) => f.code);
@@ -427,7 +482,7 @@ export async function runControls() {
   ];
   for (const [label, ok] of linkChecks) if (!ok) problems.push(`index-links control failed: ${label}`);
 
-  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length + portedChecks.length + canonChecks.length, clean: clean.length };
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length + portedChecks.length + canonChecks.length + communityChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -462,8 +517,10 @@ async function mapLimit(items, n, fn) {
 
 const locs = (xml) => [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => decode(m[1]));
 
-async function discoverSitemap(base, max, notes, tried) {
+async function discoverSitemap(base, max, notes, tried, meta = { entries: [], robots: null }) {
   const robots = await get(base + "/robots.txt", { follow: true });
+  // 404 = no robots.txt = everything allowed; anything else unreadable = unknown, so no robots findings.
+  meta.robots = robots.status === 200 ? robots.html : robots.status === 404 ? "" : null;
   const fromRobots = robots.status === 200 ? [...robots.html.matchAll(/^\s*sitemap:\s*(\S+)/gim)].map((m) => m[1]) : [];
   const queue = [...new Set([...fromRobots, base + "/sitemap.xml", base + "/sitemap_index.xml"])];
   const seen = new Set();
@@ -481,7 +538,14 @@ async function discoverSitemap(base, max, notes, tried) {
     }
     found = true;
     if (/<sitemapindex\b/i.test(r.html)) queue.push(...locs(r.html));
-    else for (const u of locs(r.html)) if (urls.length < max && !urls.includes(u)) urls.push(u);
+    else {
+      for (const u of locs(r.html)) if (urls.length < max && !urls.includes(u)) urls.push(u);
+      for (const m of r.html.matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+        const loc = (m[1].match(/<loc>\s*([^<\s]+)\s*<\/loc>/i) || [])[1];
+        const lastmod = (m[1].match(/<lastmod>\s*([^<\s]+)\s*<\/lastmod>/i) || [])[1] ?? null;
+        if (loc) meta.entries.push({ loc: decode(loc), lastmod });
+      }
+    }
   }
   return found ? urls : null;
 }
@@ -599,6 +663,179 @@ export function compareAsBots(browser, bot) {
   if (alts(a) !== alts(b)) diffs.push("hreflang set");
   if (diffs.length) out.push({ level: "FAIL", code: "googlebot-diff", msg: `Googlebot gets a different page than a browser: ${diffs.join("; ")}` });
   return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Community tips (AI SEO Rainmakers, December 2026). Each check names who it came from.
+// robots.txt read the way crawlers read it: a crawler obeys ONLY the most specific group that names
+// it, never "*" on top (Horia Basca); the longest matching rule wins, Allow wins a tie.
+// ---------------------------------------------------------------------------------------------
+
+/** Pure: robots.txt -> [{ agents: [lowercase names], rules: [{ allow, path }] }]. */
+export function parseRobots(txt) {
+  const groups = [];
+  let cur = null, lastWasAgent = false;
+  for (const raw of String(txt || "").split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "").trim();
+    const m = line.match(/^([a-z-]+)\s*:\s*(.*)$/i);
+    if (!m) continue;
+    const key = m[1].toLowerCase(), val = m[2].trim();
+    if (key === "user-agent") {
+      if (!lastWasAgent) { cur = { agents: [], rules: [] }; groups.push(cur); }
+      cur.agents.push(val.toLowerCase());
+      lastWasAgent = true;
+    } else if ((key === "allow" || key === "disallow") && cur) {
+      lastWasAgent = false;
+      if (val) cur.rules.push({ allow: key === "allow", path: val });
+      else if (key === "disallow") { /* empty Disallow allows everything */ }
+    } else lastWasAgent = false;
+  }
+  return groups;
+}
+
+const ruleMatches = (rule, path) => {
+  const re = new RegExp("^" + rule.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\\\$$/, "$"));
+  return re.test(path);
+};
+
+/** Pure: may `agent` fetch `path`? Uses only the groups naming the agent, else the "*" groups. */
+export function robotsAllows(groups, agent, path) {
+  const a = agent.toLowerCase();
+  let mine = groups.filter((g) => g.agents.some((x) => x !== "*" && a.includes(x)));
+  if (!mine.length) mine = groups.filter((g) => g.agents.includes("*"));
+  let best = null;
+  for (const r of mine.flatMap((g) => g.rules)) {
+    if (!ruleMatches(r.path, path)) continue;
+    if (!best || r.path.length > best.path.length || (r.path.length === best.path.length && r.allow)) best = r;
+  }
+  return best ? best.allow : true;
+}
+
+// The crawlers that fetch pages to ANSWER people in AI search. Blocking training crawlers (GPTBot,
+// ClaudeBot, Google-Extended, CCBot) is a separate, legitimate choice, so they are not reported.
+export const AI_SEARCH_BOTS = ["OAI-SearchBot", "ChatGPT-User", "PerplexityBot", "Perplexity-User", "Claude-SearchBot", "Claude-User"];
+
+/** Pure: findings from robots.txt for the sitemap pages and the AI search crawlers. */
+export function robotsFindings(base, robotsTxt, sitemapUrls) {
+  const out = [];
+  if (robotsTxt === null || robotsTxt === undefined) return out;
+  const groups = parseRobots(robotsTxt);
+  const pathOf = (u) => { try { const x = new URL(u); return x.pathname + x.search; } catch { return "/"; } };
+  for (const u of sitemapUrls) if (!robotsAllows(groups, "Googlebot", pathOf(u)))
+    out.push({ level: "FAIL", code: "robots-blocked", url: u, msg: "is in the sitemap but robots.txt blocks Googlebot from it, so Google never reads its canonical or noindex (idea: Aaron Agius)" });
+  const blocked = AI_SEARCH_BOTS.filter((b) => !robotsAllows(groups, b, "/"));
+  if (blocked.length) out.push({ level: "WARN", code: "ai-search-blocked", url: base + "/robots.txt",
+    msg: `robots.txt blocks ${blocked.join(", ")} from your homepage, so AI search can't read or cite it. Blocking training crawlers like GPTBot is a separate choice (idea: Mark Woodcock)` });
+  return out;
+}
+
+/** Pure: sitemap entries [{ loc, lastmod }] -> findings about lastmod (idea: Erwin Verbeek). */
+export function lastmodFindings(entries, now = Date.now()) {
+  const out = [];
+  const dated = entries.filter((e) => e.lastmod);
+  for (const e of dated) {
+    const t = Date.parse(e.lastmod);
+    if (!Number.isNaN(t) && t > now + 86400000) out.push({ level: "WARN", code: "lastmod", url: e.loc, msg: `sitemap lastmod ${e.lastmod} is in the future (idea: Erwin Verbeek)` });
+  }
+  if (dated.length >= 10 && new Set(dated.map((e) => e.lastmod)).size === 1)
+    out.push({ level: "WARN", code: "lastmod", url: dated[0].loc, msg: `all ${dated.length} sitemap pages have the same lastmod (${dated[0].lastmod}), so it is probably the build time and tells search engines nothing; it should change only when the page does (idea: Erwin Verbeek)` });
+  return out;
+}
+
+/** Pure: every JSON-LD node in a page, @graph and nesting included. */
+export function jsonldNodes(blocks) {
+  const out = [];
+  const walk = (x) => {
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (!x || typeof x !== "object") return;
+    out.push(x);
+    for (const v of Object.values(x)) if (v && typeof v === "object") walk(v);
+  };
+  for (const b of blocks) { try { walk(JSON.parse(b)); } catch { /* a broken block is reported by the json-ld check */ } }
+  return out;
+}
+
+const typeIs = (n, t) => [].concat(n["@type"] || []).some((x) => String(x).toLowerCase() === t);
+const flat = (s) => decode(String(s)).toLowerCase().replace(/<[^>]+>/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+/** Pure: text a crawler gets before any JavaScript runs. */
+export function servedText(raw) {
+  const body = visible(raw).replace(/^[\s\S]*?<body\b[^>]*>/i, "");
+  return decode(body.replace(/<noscript\b[\s\S]*?<\/noscript\s*>/gi, " ").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+}
+
+/** Pure: page-level community checks: text only after JavaScript, and FAQ schema the page doesn't show. */
+export function communityPageFindings(p) {
+  const out = [];
+  const raw = p.html || "";
+  const words = servedText(raw).split(" ").filter(Boolean).length;
+  const emptyMount = /<div\b[^>]*\bid\s*=\s*["']?(root|app|__next|__nuxt|svelte)["']?[^>]*>\s*<\/div>/i.test(raw);
+  const needsJs = /<noscript\b[^>]*>[\s\S]{0,300}?(enable|activa)[\s\S]{0,40}?javascript/i.test(raw);
+  if (words < 40 && (emptyMount || needsJs))
+    out.push({ level: "WARN", code: "js-only", url: p.url, msg: `only ${words} word(s) reach a crawler before JavaScript runs; Googlebot renders it, but GPTBot, ClaudeBot and PerplexityBot don't (idea: Aaron Agius, Erwin Verbeek)` });
+  const blocks = [...raw.matchAll(/<script\b[^>]*type\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => m[1]);
+  const text = " " + flat(servedText(raw)) + " ";
+  const missing = jsonldNodes(blocks).filter((n) => typeIs(n, "question") && n.name && !text.includes(" " + flat(n.name) + " ")).map((n) => String(n.name));
+  if (missing.length) out.push({ level: "WARN", code: "schema-not-on-page", url: p.url,
+    msg: `${missing.length} FAQ question(s) in the schema don't appear on the page, e.g. "${missing[0].slice(0, 80)}"; schema should always have an HTML equivalent (idea: Martin Andrew)` });
+  return out;
+}
+
+/** Pure: hreflang sets with no x-default, reported once for the site (idea: Charles Floate). */
+export function xDefaultFindings(pages) {
+  const without = pages.filter((p) => p.status === 200 && p.isHtml).map((p) => [p.url, readPage(p).alternates])
+    .filter(([, a]) => a.length && !a.some((x) => x.lang === "x-default"));
+  return without.length ? [{ level: "WARN", code: "hreflang-x-default", url: without[0][0],
+    msg: `${without.length} page(s) with hreflang have no x-default, so people whose language you don't offer get no default version (idea: Charles Floate)` }] : [];
+}
+
+/** Pure: every distinct sameAs URL in the site's JSON-LD, with the first page that declares it. */
+export function sameAsUrls(pages) {
+  const seen = new Map();
+  for (const p of pages) {
+    if (p.status !== 200 || !p.isHtml) continue;
+    for (const n of jsonldNodes(readPage(p).jsonld)) for (const s of [].concat(n.sameAs || [])) {
+      const u = normalize(String(s));
+      if (u && !seen.has(u)) seen.set(u, p.url);
+    }
+  }
+  return seen;
+}
+
+/** Pure: a sameAs that is gone for good (404/410). 403, 429 and timeouts are bot walls, not proof. */
+export function sameAsFindings(results) {
+  return results.filter(([, , r]) => r && (r.status === 404 || r.status === 410)).map(([u, from, r]) => ({
+    level: "WARN", code: "sameas-dead", url: from,
+    msg: `sameAs ${u} answers HTTP ${r.status}: your schema points at a dead page, the contradiction sameAs is meant to remove (idea: Andy Nelson)` }));
+}
+
+/** Pure: one old URL after a migration, followed to the end (idea: Sanel Delic). */
+export function oldUrlFindings(chain) {
+  const last = chain.hops[chain.hops.length - 1];
+  const redirects = chain.hops.filter((h) => h.status >= 300 && h.status < 400).length;
+  const url = chain.hops[0].url;
+  if (chain.loop || chain.cut || !last.status || (last.status >= 400 && last.status !== 410))
+    return [{ level: "FAIL", code: "old-url", url, msg: `old URL no longer reaches a live page: ${describeChain(chain)}` }];
+  if (last.status === 410) return [{ level: "WARN", code: "old-url", url, msg: `old URL answers 410 (removed on purpose)${redirects ? ": " + describeChain(chain) : ""}` }];
+  if (redirects > 1) return [{ level: "WARN", code: "old-url", url, msg: `old URL takes ${redirects} redirects; point it straight at the new page: ${describeChain(chain)}` }];
+  return [];
+}
+
+// --ai-bots: the door robots.txt doesn't show. A CDN or firewall bot rule (Cloudflare, a WAF) can
+// refuse AI crawlers that robots.txt allows (idea: Edvin Berggren). Like --googlebot, a user agent
+// can't prove who it is, so a refusal is a WARN to check in your CDN's bot settings, not a FAIL.
+export const AI_BOT_UAS = {
+  "OAI-SearchBot": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; OAI-SearchBot/1.3; +https://openai.com/searchbot",
+  "PerplexityBot": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
+  "ClaudeBot": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+};
+
+/** Pure: browser answer vs one AI crawler's answer for the same URL. */
+export function compareAsAiBot(browser, bot, name) {
+  if (browser.status !== 200) return [];
+  if (bot.status !== 200) return [{ level: "WARN", code: "ai-bot-blocked", msg: `a browser gets 200, ${name} gets ${bot.status ? "HTTP " + bot.status : "no answer"}: a CDN or firewall bot rule may block it even though robots.txt allows it; check your Cloudflare/WAF bot settings (idea: Edvin Berggren)` }];
+  if (looksLikeChallenge(bot) && !looksLikeChallenge(browser)) return [{ level: "WARN", code: "ai-bot-blocked", msg: `${name} gets a bot-challenge page instead of the content; check your Cloudflare/WAF bot settings (idea: Edvin Berggren)` }];
+  return [];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -743,7 +980,7 @@ async function main() {
 
   const input = process.argv[2];
   if (!input || input.startsWith("--")) {
-    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot] [--index-links [file] [--cx your-engine-id]] [--index-check [--index-limit 100] [--index-cache file]]");
+    console.log("\nUsage: node served-seo-check.mjs https://your-site.com [--max 200] [--max-links 300] [--concurrency 4] [--googlebot] [--ai-bots] [--old-urls file-or-old-sitemap-url [--max-old 500]] [--index-links [file] [--cx your-engine-id]] [--index-check [--index-limit 100] [--index-cache file]]");
     return input ? 2 : 0;
   }
   const base = new URL(/^https?:\/\//.test(input) ? input : "https://" + input).origin;
@@ -753,7 +990,8 @@ async function main() {
   const notes = [];
 
   const tried = [];
-  const urls = await discoverSitemap(base, max, notes, tried);
+  const smMeta = { entries: [], robots: null };
+  const urls = await discoverSitemap(base, max, notes, tried, smMeta);
   if (!urls) {
     console.log(`\nCould not read a sitemap at ${base}. What the server answered:`);
     for (const t of tried) console.log("  - " + t);
@@ -778,6 +1016,54 @@ async function main() {
     const host = new URL(base).hostname, other = host.startsWith("www.") ? host.slice(4) : "www." + host;
     const [h, w] = await Promise.all([get(`http://${host}/`), get(`https://${other}/`)]);
     findings.push(...hostFindings(base, h, w));
+  }
+
+  // Community tips: robots.txt, sitemap lastmod and sameAs.
+  findings.push(...robotsFindings(base, smMeta.robots, onSite));
+  if (smMeta.robots === null) notes.push("robots.txt could not be read, so its rules were not checked");
+  findings.push(...lastmodFindings(smMeta.entries.filter((e) => normalize(e.loc) && sameSite(e.loc, base))));
+  const sameAll = sameAsUrls(pages);
+  const sameList = [...sameAll].slice(0, 30);
+  if (sameList.length) {
+    const res = await mapLimit(sameList, conc, async ([u, from]) => [u, from, await get(u, { follow: true, ua: BROWSER_UA })]);
+    findings.push(...sameAsFindings(res));
+    notes.push(`${sameList.length} sameAs link(s) checked${sameAll.size > 30 ? ` (first 30 of ${sameAll.size})` : ""}`);
+  }
+
+  // --ai-bots: ask as a browser and as each AI crawler, and compare (first 20 working pages).
+  if (process.argv.includes("--ai-bots")) {
+    const ok = pages.filter((p) => p.status === 200 && p.isHtml).slice(0, 20);
+    const rows = await mapLimit(ok, conc, async (p) => {
+      const b = await get(p.url, { ua: BROWSER_UA });
+      const res = [];
+      for (const [name, ua] of Object.entries(AI_BOT_UAS)) res.push(...compareAsAiBot(b, await get(p.url, { ua }), name).map((f) => ({ ...f, url: p.url })));
+      return res;
+    });
+    findings.push(...rows.flat());
+    notes.push(`--ai-bots: ${ok.length} page(s) asked as a browser and as ${Object.keys(AI_BOT_UAS).join(", ")}`);
+  }
+
+  // --old-urls: after a migration, every old URL must still reach a live page (idea: Sanel Delic).
+  const oi = process.argv.indexOf("--old-urls");
+  if (oi !== -1) {
+    const src = process.argv[oi + 1];
+    if (!src || src.startsWith("--")) { console.log("\n--old-urls needs a file with one old URL per line, or the URL of the old sitemap."); return 2; }
+    let old = [];
+    if (/^https?:\/\//i.test(src)) {
+      const r = await get(src, { follow: true });
+      old = r.status === 200 ? locs(r.html) : [];
+      if (old.length && old.every((u) => /\.xml(\?|$)/i.test(u))) old = (await mapLimit(old, conc, (u) => get(u, { follow: true }))).flatMap((x) => x.status === 200 ? locs(x.html) : []);
+      if (!old.length) { console.log(`\n--old-urls: no URLs found in ${src} (HTTP ${r.status})`); return 2; }
+    } else {
+      const { readFileSync } = await import("node:fs");
+      try { old = readFileSync(src, "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => /^https?:\/\//i.test(l)); }
+      catch { console.log(`\n--old-urls: could not read ${src}`); return 2; }
+      if (!old.length) { console.log(`\n--old-urls: ${src} has no lines starting with http:// or https://`); return 2; }
+    }
+    old = [...new Set(old)].slice(0, arg("--max-old", 500));
+    const chains = await mapLimit(old, conc, (u) => traceChain(u, (x) => get(x)));
+    for (const ch of chains) findings.push(...oldUrlFindings(ch));
+    notes.push(`--old-urls: ${old.length} old URL(s) followed to where they land`);
   }
 
   // --googlebot: ask for every working sitemap page as a browser and as Googlebot, and compare.

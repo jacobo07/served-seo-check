@@ -24,7 +24,9 @@ It ends with one line: `SERVED_SEO_CHECK=PASS` or `SERVED_SEO_CHECK=FAIL`, and e
 failures), 1 (failures found) or 2 (it could not run). So you can also put it after a deploy.
 
 Options: `--max 200` (sitemap pages to check), `--max-links 300` (other URLs to fetch),
-`--concurrency 4` (requests at the same time), `--googlebot` (see below). Run it on your own sites.
+`--concurrency 4` (requests at the same time), `--googlebot` (see below), `--ai-bots` (asks the first 20
+pages as OAI-SearchBot, PerplexityBot and ClaudeBot too), `--old-urls old.txt` or `--old-urls https://old-site/sitemap.xml`
+(after a migration: every old URL must still reach a live page, `--max-old 500`). Run it on your own sites.
 
 **Does Google get the same page you do?** With `--googlebot` it asks for every sitemap page twice,
 once as a normal browser and once as Googlebot, and compares status, noindex, canonical, title and
@@ -92,6 +94,8 @@ everyone, `--index-links` is the way.
 | FAIL | hreflang: an invalid language code, a set that does not include the page itself, the same language pointing to two pages, or a translation that does not point back |
 | FAIL | a JSON-LD block that does not parse |
 | FAIL | an internal link that answers 4xx or 5xx |
+| FAIL | a sitemap page that robots.txt blocks for Googlebot, so Google never reads its canonical or noindex (Aaron Agius) |
+| FAIL | with `--old-urls`: an old URL that no longer reaches a live page (Sanel Delic) |
 | WARN | no meta description, no canonical, no `<h1>` or more than one |
 | WARN | two pages with the same title or the same description |
 | WARN | an internal link that redirects (with its whole chain), and 2 or more redirects in a row (idea: Erwin Verbeek) |
@@ -99,6 +103,14 @@ everyone, `--index-links` is the way.
 | WARN | linked pages that work but are not in the sitemap |
 | WARN | no `lang` on `<html>`, no meta viewport, no character set (meta or header), a meta refresh, an `og:url` that differs from the canonical (from claude-seo) |
 | WARN | images with no `alt` (`alt=""`, `aria-hidden` and `role="presentation"` count as decorative), `http://` resources on an https page, a `nofollow` page, template filler text (from claude-seo) |
+| WARN | robots.txt blocks an AI search crawler (OAI-SearchBot, ChatGPT-User, PerplexityBot, Claude-SearchBot...) from your homepage; a bot with its own group ignores the `*` rules, as crawlers do (Mark Woodcock, Horia Basca). Blocking training crawlers like GPTBot is your choice and isn't reported |
+| WARN | sitemap `lastmod` in the future, or the same on every page (Erwin Verbeek) |
+| WARN | almost no text before JavaScript runs (an empty app root, or a noscript asking for JavaScript): AI crawlers don't run it (Aaron Agius, Erwin Verbeek) |
+| WARN | FAQ questions in the schema that the page doesn't show (Martin Andrew) |
+| WARN | a `sameAs` link that answers 404 or 410 (Andy Nelson) |
+| WARN | hreflang sets with no `x-default`, once for the site (Charles Floate) |
+| WARN | with `--ai-bots`: a browser gets the page, an AI crawler user agent is refused or gets a challenge page, so check your CDN or firewall bot settings (Edvin Berggren) |
+| WARN | with `--old-urls`: an old URL that takes 2+ redirects, or answers 410 |
 | WARN | `http://` that doesn't redirect to `https://`, or does it with a temporary 302/307; the www and bare host both serving the site (from claude-seo) |
 | extra | with `--index-links`: an HTML page with one `site:` search per sitemap page, for you to look at (idea: Max Aulne) |
 | WARN | with `--index-check`: a sitemap page Google's search API returns nothing for, and the pages that link to it (idea: Max Aulne) |
@@ -108,7 +120,7 @@ FAIL; the debatable ones are WARN, so a PASS with warnings is a reasonable state
 
 ## Why you can trust a PASS
 
-Before it looks at your site, the script runs itself on pages that are broken on purpose: 69 planted
+Before it looks at your site, the script runs itself on pages that are broken on purpose: 97 planted
 defects that it must catch, and 3 clean pages that must stay clean. The redirect checks run against a
 small fake server (a 2-hop chain with a relative `Location`, a loop, a chain that ends in a 404), so
 the hop-following itself is tested, not just the verdict. One of the clean pages is
@@ -130,6 +142,14 @@ Tested before publishing on four live sites: two Next.js sites, a multilingual W
 page instead of your sitemap. The script says so plainly instead of pretending you have no sitemap.
 That is not necessarily a problem for Google, but it is worth asking your host, and checking a page
 in Search Console's URL Inspection.
+
+## Ideas from the community
+
+Version 1.6 came out of reading every post in the AI SEO Rainmakers community on Skool and keeping only the
+advice a script can check on a live site. Each row above names who it came from: Aaron Agius, Andy Nelson,
+Charles Floate, Edvin Berggren, Erwin Verbeek, Horia Basca, Mark Woodcock, Martin Andrew and Sanel Delic.
+Earlier ideas: Erwin Verbeek (redirect chains, canonical probe), Samuel Ting (`--googlebot`), Max Aulne (index
+check). If you have one, open an issue and it goes in with your name.
 
 ## For the full audit: claude-seo
 

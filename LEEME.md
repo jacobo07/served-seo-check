@@ -97,6 +97,8 @@ Para casi todo el mundo, `--index-links` es el camino.
 | FAIL | hreflang: un código de idioma no válido, un conjunto que no incluye a la propia página, el mismo idioma apuntando a dos páginas, o una traducción que no apunta de vuelta |
 | FAIL | un bloque JSON-LD que no se puede leer |
 | FAIL | un enlace interno que responde 4xx o 5xx |
+| FAIL | una página del sitemap que robots.txt bloquea a Googlebot, así que Google nunca lee su canonical ni su noindex (Aaron Agius) |
+| FAIL | con `--old-urls`: una URL antigua que ya no llega a una página viva (Sanel Delic) |
 | WARN | sin meta description, sin canonical, sin `<h1>` o con más de uno |
 | WARN | dos páginas con el mismo título o la misma descripción |
 | WARN | un enlace interno que redirige (con su cadena entera), y 2 o más redirecciones seguidas (idea de Erwin Verbeek) |
@@ -104,6 +106,14 @@ Para casi todo el mundo, `--index-links` es el camino.
 | WARN | páginas enlazadas que funcionan pero no están en el sitemap |
 | WARN | sin `lang` en `<html>`, sin meta viewport, sin juego de caracteres (meta o cabecera), un meta refresh, un `og:url` distinto del canonical (de claude-seo) |
 | WARN | imágenes sin `alt` (`alt=""`, `aria-hidden` y `role="presentation"` cuentan como decorativas), recursos `http://` en una página https, una página `nofollow`, texto de relleno de plantilla (de claude-seo) |
+| WARN | robots.txt bloquea un rastreador de búsqueda con IA (OAI-SearchBot, ChatGPT-User, PerplexityBot, Claude-SearchBot...) en tu portada; un bot con su propio grupo ignora las reglas de `*`, como hacen los rastreadores (Mark Woodcock, Horia Basca). Bloquear rastreadores de entrenamiento como GPTBot es decisión tuya y no se avisa |
+| WARN | `lastmod` del sitemap en el futuro, o igual en todas las páginas (Erwin Verbeek) |
+| WARN | casi nada de texto antes de que se ejecute JavaScript (un contenedor vacío o un noscript que pide JavaScript): los rastreadores de IA no lo ejecutan (Aaron Agius, Erwin Verbeek) |
+| WARN | preguntas FAQ del schema que la página no enseña (Martin Andrew) |
+| WARN | un enlace `sameAs` que responde 404 o 410 (Andy Nelson) |
+| WARN | conjuntos de hreflang sin `x-default`, una vez para toda la web (Charles Floate) |
+| WARN | con `--ai-bots`: un navegador recibe la página y un rastreador de IA recibe un rechazo o una página de desafío; revisa los ajustes de bots de tu CDN o firewall (Edvin Berggren) |
+| WARN | con `--old-urls`: una URL antigua que da 2 o más redirecciones, o responde 410 |
 | WARN | `http://` que no redirige a `https://`, o lo hace con un 302/307 temporal; el dominio con www y sin www sirviendo los dos la web (de claude-seo) |
 | extra | con `--index-links`: una página HTML con una búsqueda `site:` por página del sitemap, para mirarla tú (idea de Max Aulne) |
 | WARN | con `--index-check`: una página del sitemap para la que la búsqueda de Google no devuelve nada, y las páginas que la enlazan (idea de Max Aulne) |
@@ -113,7 +123,7 @@ errores claros son FAIL; lo discutible es WARN, y un PASS con avisos es un estad
 
 ## Por qué te puedes fiar de un PASS
 
-Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 69 fallos
+Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 97 fallos
 sembrados que tiene que encontrar y 3 páginas limpias que tienen que seguir limpias. Una de las
 limpias está escrita como escriben las etiquetas WordPress y el HTML hecho a mano (otro orden,
 otras mayúsculas, otras comillas), porque una comprobación que solo entiende un CMS da errores que
@@ -135,6 +145,18 @@ herramientas) con una página de verificación en vez de tu sitemap. El script t
 en vez de hacer como que no tienes sitemap. No tiene por qué ser un problema con Google, pero
 merece la pena preguntarle a tu hosting y comprobar una página en la Inspección de URLs de Search
 Console.
+
+## Ideas de la comunidad
+
+La versión 1.6 sale de leer todos los posts de la comunidad AI SEO Rainmakers en Skool y quedarme solo con los
+consejos que un script puede comprobar en una web publicada. Cada fila de la tabla dice de quién es: Aaron
+Agius, Andy Nelson, Charles Floate, Edvin Berggren, Erwin Verbeek, Horia Basca, Mark Woodcock, Martin Andrew y
+Sanel Delic. Antes: Erwin Verbeek (cadenas de redirecciones, el canonical que se sigue), Samuel Ting
+(`--googlebot`), Max Aulne (índice). Si tienes una idea, abre un issue y entra con tu nombre.
+
+Opciones nuevas: `--ai-bots` (pide las 20 primeras páginas también como OAI-SearchBot, PerplexityBot y
+ClaudeBot) y `--old-urls antiguas.txt` o `--old-urls https://web-antigua/sitemap.xml` (tras una migración, cada
+URL antigua tiene que seguir llegando a una página viva; `--max-old 500`).
 
 ## Para la auditoría completa: claude-seo
 
