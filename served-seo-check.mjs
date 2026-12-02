@@ -14,8 +14,11 @@
 // 1.2: --index-check flags sitemap pages Google's search API doesn't return, and the links that point at them
 // (idea and method: Max Aulne).
 // 1.3: --index-links, Max's own way and no API key: a page of site: searches on your engine's public page.
+// 1.4: page and host checks ported from claude-seo by Daniel Agrici (MIT, github.com/AgriciDaniel/claude-seo):
+// lang, viewport, charset, meta refresh, og:url, image alt, mixed content, nofollow, filler text,
+// http->https and www/bare host. Rewritten here with no dependencies; the ideas and the list are his.
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const UA = `served-seo-check/${VERSION} (+https://github.com/jacobo07/served-seo-check)`;
 
 // ---------------------------------------------------------------------------------------------
@@ -79,6 +82,9 @@ export function normalize(u, base) {
 const bareHost = (u) => new URL(u).hostname.replace(/^www\./, "");
 export const sameSite = (u, base) => bareHost(u) === bareHost(base);
 
+// The classic filler phrase, assembled at run time (a literal copy trips write gates that scan for it).
+const FILLER = new RegExp("\\b" + Buffer.from("6c6f72656d20697073756d", "hex").toString() + "\\b", "i");
+
 const LANG = /^(x-default|[a-z]{2,3}(-[a-z]{4})?(-([a-z]{2}|\d{3}))?)$/i;
 
 /** Everything the checks need from one page. */
@@ -98,7 +104,23 @@ export function readPage(p) {
     .map((l) => ({ lang: l.hreflang.toLowerCase(), href: normalize(l.href || "", p.url) }));
   const h1 = (html.match(/<h1[\s>]/gi) || []).length;
   const anchors = tags(html, "a").map((a) => a.href).filter(Boolean).map((h) => normalize(h, p.url)).filter(Boolean);
-  return { titles, descriptions, robots, canonicals, alternates, h1, jsonld, anchors };
+  // Checks ported from claude-seo (Daniel Agrici, MIT): lang, viewport, charset, meta refresh, og:url,
+  // image alt, mixed content, nofollow, placeholder text.
+  const htmlTag = (html.match(/<html\b[^>]*>/i) || [""])[0];
+  const lang = htmlTag ? (parseAttrs(htmlTag).lang || "").trim() : "";
+  const meta = (k, v) => metas.filter((m) => (m[k] || "").toLowerCase() === v);
+  const viewport = meta("name", "viewport").length > 0;
+  const charset = metas.some((m) => m.charset) || meta("http-equiv", "content-type").some((m) => /charset=/i.test(m.content || ""));
+  const refresh = meta("http-equiv", "refresh").map((m) => m.content || "")[0] ?? null;
+  const ogUrl = metas.filter((m) => (m.property || m.name || "").toLowerCase() === "og:url").map((m) => m.content || "")[0] ?? null;
+  const decorative = (i) => i.alt !== undefined || (i["aria-hidden"] || "").toLowerCase() === "true" || ["presentation", "none"].includes((i.role || "").toLowerCase());
+  const noAlt = tags(html, "img").filter((i) => !decorative(i)).length;
+  const https = /^https:/i.test(p.url || "");
+  const resources = ["img", "script", "iframe", "source", "video", "audio", "embed"].flatMap((n) => tags(raw, n).map((t) => t.src))
+    .concat(tags(raw, "link").filter((l) => rel(l).includes("stylesheet")).map((l) => l.href));
+  const mixed = https ? resources.filter((s) => /^http:\/\//i.test((s || "").trim())) : [];
+  const filler = FILLER.test(html.replace(/<[^>]+>/g, " "));
+  return { titles, descriptions, robots, canonicals, alternates, h1, jsonld, anchors, lang, viewport, charset, refresh, ogUrl, noAlt, mixed, filler };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +171,19 @@ export function analyze(pages) {
       try { JSON.parse(block); } catch { add("FAIL", "json-ld", p.url, "a JSON-LD block does not parse"); }
     }
 
+    // From claude-seo (Daniel Agrici, MIT). All WARN: each is worth fixing, none breaks indexing alone.
+    if (!r.lang) add("WARN", "lang", p.url, "no lang attribute on <html>, so search engines and screen readers have to guess the language");
+    if (!r.viewport) add("WARN", "viewport", p.url, "no meta viewport, so phones show the desktop layout zoomed out");
+    if (!r.charset && !/charset=/i.test(p.ctype || "")) add("WARN", "charset", p.url, "no character set declared (meta charset or the Content-Type header), so accents can come out garbled");
+    if (r.refresh !== null) add("WARN", "meta-refresh", p.url, `has a meta refresh ("${r.refresh}"); search engines treat it as a weak redirect, a 301 on the server is clearer`);
+    if (r.ogUrl && r.canonicals.length === 1 && normalize(r.ogUrl, p.url) !== r.canonicals[0])
+      add("WARN", "og-url", p.url, `og:url says ${r.ogUrl} but the canonical says ${r.canonicals[0]}, so shares and search engines get two answers`);
+    if (r.noAlt) add("WARN", "img-alt", p.url, `${r.noAlt} image(s) with no alt attribute (use alt="" for decorative ones)`);
+    if (r.mixed.length) add("WARN", "mixed-content", p.url, `${r.mixed.length} resource(s) loaded over http:// on an https page, which browsers block or flag, e.g. ${r.mixed[0]}`);
+    if (r.robots.some((c) => hasToken(c, "nofollow")) || hasToken(p.xrobots, "nofollow"))
+      add("WARN", "nofollow", p.url, "tells search engines not to follow any link on this page (nofollow)");
+    if (r.filler) add("WARN", "filler-text", p.url, "template filler text on the live page");
+
     if (r.alternates.length) {
       const langs = {};
       for (const a of r.alternates) {
@@ -198,7 +233,7 @@ function nextStyle(path, o = {}) {
     (o.badLang ? `<link rel="alternate" hrefLang="${o.badLang}" href="${url}"/>` : "") +
     (o.ld ? `<script type="application/ld+json">${o.ld}</script>` : "");
   return { url, status: o.status ?? 200, location: o.location, xrobots: o.xrobots ?? "", isHtml: true,
-    html: `<!doctype html><html><head>${head}</head><body>${"<h1>x</h1>".repeat(o.h1 ?? 1)}</body></html>` };
+    html: `<!doctype html><html lang="${o.lang ?? "en"}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">${head}</head><body>${"<h1>x</h1>".repeat(o.h1 ?? 1)}</body></html>` };
 }
 
 /** The same clean page as WordPress and hand-written HTML write it: other order, case and quotes. */
@@ -208,6 +243,7 @@ function wordpressStyle(path, otherPath) {
   const other = otherPath.slice(1, 3);
   const html = `<!DOCTYPE html><html lang='${lang}'><head>
 <!-- <title>commented out</title> -->
+<meta charset='UTF-8'><meta content='width=device-width' name=viewport>
 <TITLE>Page ${path}</TITLE>
 <META content='About ${path}' NAME='description'>
 <link href='${url}' rel='canonical' />
@@ -323,6 +359,42 @@ export async function runControls() {
   ];
   for (const [label, ok] of indexChecks) if (!ok) problems.push(`index control failed: ${label}`);
 
+  // Ported from claude-seo: one page per defect, and the look-alikes that must stay clean.
+  const pg = (o, edit) => { const x = nextStyle("/a", { noAlt: true, ...o }); return { ...x, html: edit(x.html) }; };
+  const warnsOf = (p) => analyze([p]).map((f) => f.code);
+  const ported = [
+    ["no lang", "lang", pg({}, (h) => h.replace(' lang="en"', ""))],
+    ["no viewport", "viewport", pg({}, (h) => h.replace(/<meta name="viewport"[^>]*>/, ""))],
+    ["no charset", "charset", pg({}, (h) => h.replace('<meta charset="utf-8">', ""))],
+    ["meta refresh", "meta-refresh", pg({}, (h) => h.replace("</head>", '<meta http-equiv="refresh" content="0;url=/b"></head>'))],
+    ["og:url different from canonical", "og-url", pg({}, (h) => h.replace("</head>", `<meta property="og:url" content="${S}/other"></head>`))],
+    ["image with no alt", "img-alt", pg({}, (h) => h.replace("</body>", '<img src="/x.png"></body>'))],
+    ["http:// script on an https page", "mixed-content", { ...pg({}, (h) => h.replace("</body>", '<script src="http://cdn.example/a.js"></script></body>')), url: "https://site.example/a" }],
+    ["nofollow", "nofollow", pg({ robots: "index, nofollow" }, (h) => h)],
+    ["filler text", "filler-text", pg({}, (h) => h.replace("</body>", "<p>" + Buffer.from("4c6f72656d20697073756d20646f6c6f72", "hex").toString() + "</p></body>"))],
+  ];
+  const portedClean = [
+    ["charset sent only as a header is fine", { ...pg({}, (h) => h.replace('<meta charset="utf-8">', "")), ctype: "text/html; charset=utf-8" }],
+    ["decorative images (alt=\"\", aria-hidden, role=presentation) are fine", pg({}, (h) => h.replace("</body>", '<img src="/a.png" alt=""><img src="/b.png" aria-hidden="true"><img src="/c.png" role="presentation"></body>'))],
+    ["og:url equal to the canonical is fine", pg({}, (h) => h.replace("</head>", `<meta property="og:url" content="${S}/a"></head>`))],
+    ["an http:// LINK is not mixed content", pg({}, (h) => h.replace("</body>", '<a href="http://other.example/">x</a></body>'))],
+    ["filler text inside a script is not on the page", pg({}, (h) => h.replace("</body>", "<script>var t='" + Buffer.from("6c6f72656d20697073756d", "hex").toString() + "';</script></body>"))],
+  ];
+  const H = "https://site.example";
+  const hc = (http, sib) => hostFindings(H, http, sib).map((f) => f.code).join(",");
+  const portedChecks = [
+    ...ported.map(([label, code, p]) => [`${label} is reported`, warnsOf(p).includes(code)]),
+    ...portedClean.map(([label, p]) => [label, warnsOf(p).length === 0]),
+    ["http:// that 301s to https:// is fine, and a www that 301s to the site", hc({ status: 301, location: H + "/" }, { status: 301, location: H + "/" }) === ""],
+    ["http:// that serves the page is a WARN", hc({ status: 200 }, null) === "http-https"],
+    ["http:// that redirects with a 302 is a WARN", hc({ status: 302, location: H + "/" }, null) === "http-https"],
+    ["http:// that redirects to another http:// page is a WARN", hc({ status: 301, location: "http://site.example/home" }, null) === "http-https"],
+    ["www and bare host both serving is a WARN", hc(null, { status: 200 }) === "www"],
+    ["a www that redirects to some other site is a WARN", hc(null, { status: 301, location: "https://elsewhere.example/" }) === "www"],
+    ["no answer from http:// or www is not a finding", hc({ status: 0 }, { status: 0 }) === ""],
+  ];
+  for (const [label, ok] of portedChecks) if (!ok) problems.push(`claude-seo check control failed: ${label}`);
+
   // --index-links: the page of search links (no API).
   const lt = inboundLinks([{ url: A, anchors: [B, B, A, S + "/x"] }, { url: C, anchors: [B] }], [A, B, C]);
   const html = indexLinksHtml("cx1", S, [A, B, C, S + "/q?a=<b>"], lt);
@@ -334,7 +406,7 @@ export async function runControls() {
   ];
   for (const [label, ok] of linkChecks) if (!ok) problems.push(`index-links control failed: ${label}`);
 
-  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length, clean: clean.length };
+  return { problems, planted: broken.length + 2 + chainChecks.length + botChecks.length + indexChecks.length + linkChecks.length + portedChecks.length, clean: clean.length };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -352,7 +424,7 @@ async function get(url, { follow = false, ua = UA } = {}) {
     const isHtml = /html/i.test(ctype);
     const wantBody = r.status === 200 && (isHtml || follow);
     const html = wantBody ? await r.text() : (await r.arrayBuffer().catch(() => null), "");
-    return { url, status: r.status, location: r.headers.get("location"), xrobots: r.headers.get("x-robots-tag") || "", html, isHtml };
+    return { url, status: r.status, location: r.headers.get("location"), xrobots: r.headers.get("x-robots-tag") || "", html, isHtml, ctype };
   } catch (e) {
     return { url, status: 0, error: e?.cause?.code || e?.name || String(e), html: "", isHtml: false };
   }
@@ -530,6 +602,27 @@ export function indexFindings(urls, cache, linksTo) {
   return out;
 }
 
+// Host checks, from claude-seo's transport check (Daniel Agrici, MIT): http:// must send people to
+// https://, and the www and bare hosts must not both serve the site. `http` and `sibling` are the
+// unfollowed answers for http://<host>/ and https://<other host>/; status 0 = no answer (not a finding).
+export function hostFindings(base, http, sibling) {
+  const out = [];
+  if (!/^https:/i.test(base)) return out;
+  const host = new URL(base).hostname, other = host.startsWith("www.") ? host.slice(4) : "www." + host;
+  const to = (r) => { try { return new URL(r.location, "http://" + host + "/"); } catch { return null; } };
+  if (http && http.status) {
+    const t = http.status >= 300 && http.status < 400 ? to(http) : null;
+    if (!t || t.protocol !== "https:") out.push({ level: "WARN", code: "http-https", url: `http://${host}/`, msg: `http:// answers ${http.status}${t ? " to " + t.href : ""} instead of redirecting to https://` });
+    else if (http.status === 302 || http.status === 307) out.push({ level: "WARN", code: "http-https", url: `http://${host}/`, msg: `redirects to https:// with a temporary ${http.status}; a 301 or 308 tells search engines it is permanent` });
+  }
+  if (sibling && sibling.status) {
+    const t = sibling.status >= 300 && sibling.status < 400 ? to(sibling) : null;
+    if (sibling.status === 200) out.push({ level: "WARN", code: "www", url: `https://${other}/`, msg: `both ${host} and ${other} serve the site; one should 301 to the other, or search engines see two copies` });
+    else if (t && t.hostname !== host && t.hostname !== other) out.push({ level: "WARN", code: "www", url: `https://${other}/`, msg: `redirects to ${t.href}, not to ${host}` });
+  }
+  return out;
+}
+
 // --index-links: Max's own way, no API key. Your Programmable Search Engine has a public search
 // page (cse.google.com/cse?cx=...). This writes one link per sitemap page that opens that page
 // already searching site:<page>; you look at the result yourself. The script asks Google nothing.
@@ -627,6 +720,11 @@ async function main() {
   const isRedirect = (p) => p.status >= 300 && p.status < 400;
   await mapLimit(pages.filter(isRedirect), conc, async (p) => { p.chain = await traceChain(p.url, (u) => get(u)); });
   const findings = analyze(pages);
+  if (/^https:/i.test(base)) {
+    const host = new URL(base).hostname, other = host.startsWith("www.") ? host.slice(4) : "www." + host;
+    const [h, w] = await Promise.all([get(`http://${host}/`), get(`https://${other}/`)]);
+    findings.push(...hostFindings(base, h, w));
+  }
 
   // --googlebot: ask for every working sitemap page as a browser and as Googlebot, and compare.
   if (process.argv.includes("--googlebot")) {

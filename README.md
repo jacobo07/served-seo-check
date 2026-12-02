@@ -97,6 +97,9 @@ everyone, `--index-links` is the way.
 | WARN | an internal link that redirects (with its whole chain), and 2 or more redirects in a row (idea: Erwin Verbeek) |
 | WARN | with `--googlebot`: a browser gets the page, a Googlebot user agent gets 401, 403 or 429 |
 | WARN | linked pages that work but are not in the sitemap |
+| WARN | no `lang` on `<html>`, no meta viewport, no character set (meta or header), a meta refresh, an `og:url` that differs from the canonical (from claude-seo) |
+| WARN | images with no `alt` (`alt=""`, `aria-hidden` and `role="presentation"` count as decorative), `http://` resources on an https page, a `nofollow` page, template filler text (from claude-seo) |
+| WARN | `http://` that doesn't redirect to `https://`, or does it with a temporary 302/307; the www and bare host both serving the site (from claude-seo) |
 | extra | with `--index-links`: an HTML page with one `site:` search per sitemap page, for you to look at (idea: Max Aulne) |
 | WARN | with `--index-check`: a sitemap page Google's search API returns nothing for, and the pages that link to it (idea: Max Aulne) |
 
@@ -105,7 +108,7 @@ FAIL; the debatable ones are WARN, so a PASS with warnings is a reasonable state
 
 ## Why you can trust a PASS
 
-Before it looks at your site, the script runs itself on pages that are broken on purpose: 41 planted
+Before it looks at your site, the script runs itself on pages that are broken on purpose: 62 planted
 defects that it must catch, and 3 clean pages that must stay clean. The redirect checks run against a
 small fake server (a 2-hop chain with a relative `Location`, a loop, a chain that ends in a 404), so
 the hop-following itself is tested, not just the verdict. One of the clean pages is
@@ -127,6 +130,14 @@ Tested before publishing on four live sites: two Next.js sites, a multilingual W
 page instead of your sitemap. The script says so plainly instead of pretending you have no sitemap.
 That is not necessarily a problem for Google, but it is worth asking your host, and checking a page
 in Search Console's URL Inspection.
+
+## For the full audit: claude-seo
+
+This script is the quick alarm after a deploy. For everything it doesn't do (E-E-A-T, generating schema, GEO and AI search,
+backlinks, local SEO, Core Web Vitals, reports), use [claude-seo](https://github.com/AgriciDaniel/claude-seo) by Daniel
+Agrici, a free Claude Code skill with 29 sub-skills. The page and host checks marked "from claude-seo" above are his ideas,
+rewritten here as dependency-free JavaScript with their own planted controls. claude-seo is MIT licensed,
+Copyright (c) 2026 agricidaniel.
 
 ## If something goes wrong
 

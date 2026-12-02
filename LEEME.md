@@ -102,6 +102,9 @@ Para casi todo el mundo, `--index-links` es el camino.
 | WARN | un enlace interno que redirige (con su cadena entera), y 2 o más redirecciones seguidas (idea de Erwin Verbeek) |
 | WARN | con `--googlebot`: un navegador recibe la página y un user agent de Googlebot recibe 401, 403 o 429 |
 | WARN | páginas enlazadas que funcionan pero no están en el sitemap |
+| WARN | sin `lang` en `<html>`, sin meta viewport, sin juego de caracteres (meta o cabecera), un meta refresh, un `og:url` distinto del canonical (de claude-seo) |
+| WARN | imágenes sin `alt` (`alt=""`, `aria-hidden` y `role="presentation"` cuentan como decorativas), recursos `http://` en una página https, una página `nofollow`, texto de relleno de plantilla (de claude-seo) |
+| WARN | `http://` que no redirige a `https://`, o lo hace con un 302/307 temporal; el dominio con www y sin www sirviendo los dos la web (de claude-seo) |
 | extra | con `--index-links`: una página HTML con una búsqueda `site:` por página del sitemap, para mirarla tú (idea de Max Aulne) |
 | WARN | con `--index-check`: una página del sitemap para la que la búsqueda de Google no devuelve nada, y las páginas que la enlazan (idea de Max Aulne) |
 
@@ -110,7 +113,7 @@ errores claros son FAIL; lo discutible es WARN, y un PASS con avisos es un estad
 
 ## Por qué te puedes fiar de un PASS
 
-Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 41 fallos
+Antes de mirar tu web, el script se pasa a sí mismo por páginas rotas a propósito: 62 fallos
 sembrados que tiene que encontrar y 3 páginas limpias que tienen que seguir limpias. Una de las
 limpias está escrita como escriben las etiquetas WordPress y el HTML hecho a mano (otro orden,
 otras mayúsculas, otras comillas), porque una comprobación que solo entiende un CMS da errores que
@@ -132,6 +135,15 @@ herramientas) con una página de verificación en vez de tu sitemap. El script t
 en vez de hacer como que no tienes sitemap. No tiene por qué ser un problema con Google, pero
 merece la pena preguntarle a tu hosting y comprobar una página en la Inspección de URLs de Search
 Console.
+
+## Para la auditoría completa: claude-seo
+
+Este script es la alarma rápida después de un despliegue. Para todo lo que no hace (E-E-A-T, generar schema, GEO y
+búsqueda con IA, enlaces entrantes, SEO local, Core Web Vitals, informes), usa
+[claude-seo](https://github.com/AgriciDaniel/claude-seo) de Daniel Agrici, una skill gratuita de Claude Code con 29
+sub-skills. Las comprobaciones de página y de dominio marcadas «de claude-seo» en la tabla son ideas suyas, reescritas
+aquí en JavaScript sin dependencias y con sus propios controles plantados. claude-seo tiene licencia MIT,
+Copyright (c) 2026 agricidaniel.
 
 ## Si algo no va bien
 
